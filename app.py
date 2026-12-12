@@ -88,8 +88,7 @@ st.title("₿ Bitcoin · Kalshi 15-minute predictor")
 st.subheader("Official CF Benchmarks Connection")
 
 try:
-    
-st.subheader("Official CF Benchmarks Connection")
+    st.subheader("Official CF Benchmarks Connection")
 
 try:
     brti_response = get_brti_data()
