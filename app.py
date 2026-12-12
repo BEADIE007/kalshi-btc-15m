@@ -166,6 +166,40 @@ def parse_brti_record(record: dict):
     return value, parsed_time
 
 
+def calculate_brti_momentum(valid_records):
+    """Calculate BRTI returns over 1, 5, and 15 minutes from value/time records."""
+    timed = []
+    for value, record_time, _record in valid_records:
+        if record_time is not None:
+            timed.append((record_time.timestamp(), float(value)))
+
+    timed.sort(key=lambda item: item[0])
+    if not timed:
+        return {"1m": None, "5m": None, "15m": None, "fresh": False}
+
+    latest_ts, latest_value = timed[-1]
+    results = {}
+    for label, seconds in [("1m", 60), ("5m", 300), ("15m", 900)]:
+        cutoff = latest_ts - seconds
+        # Select the closest record at or before the requested lookback.
+        candidates = [item for item in timed if item[0] <= cutoff]
+        if not candidates:
+            results[label] = None
+            continue
+        prior_ts, prior_value = candidates[-1]
+        # Reject a lookback if the nearest prior sample is too far away.
+        if cutoff - prior_ts > 20 or prior_value <= 0:
+            results[label] = None
+        else:
+            results[label] = (latest_value / prior_value - 1.0) * 100.0
+
+    age_seconds = max(0.0, time.time() - latest_ts)
+    results["fresh"] = age_seconds <= 30
+    results["age_seconds"] = age_seconds
+    results["latest_value"] = latest_value
+    return results
+
+
 def show_brti_section():
     st.subheader("Official CF Benchmarks connection")
 
@@ -181,7 +215,7 @@ def show_brti_section():
             with st.expander("BRTI response structure"):
                 st.write("Top-level keys:", list(response_json.keys()))
                 st.json(response_json)
-            return
+            return None
 
         valid_records = []
         for record in records:
@@ -196,9 +230,13 @@ def show_brti_section():
             )
             with st.expander("Sample BRTI record"):
                 st.json(records[0])
-            return
+            return None
 
-        latest_value, latest_time, latest_record = valid_records[-1]
+        latest_value, latest_time, latest_record = max(
+            valid_records,
+            key=lambda item: item[1].timestamp() if item[1] is not None else -1,
+        )
+        momentum = calculate_brti_momentum(valid_records)
 
         st.success("Successfully connected to Kalshi's BRTI endpoint")
         st.metric("Latest official BRTI value", f"${latest_value:,.2f}")
@@ -218,6 +256,8 @@ def show_brti_section():
             st.write("Latest record fields:", list(latest_record.keys()))
             st.json(latest_record)
 
+        return momentum
+
     except KeyError as exc:
         st.error(
             f"Missing Streamlit Secret: {exc}. Check KALSHI_API_KEY_ID "
@@ -231,9 +271,10 @@ def show_brti_section():
     except Exception as exc:
         st.error("BRTI connection test failed.")
         st.code(str(exc))
+    return None
 
 
-show_brti_section()
+brti_momentum = show_brti_section()
 
 # ---------------------------------------------------------------------
 # User controls
@@ -245,8 +286,8 @@ with st.sidebar:
     st.caption("This dashboard is read-only and never places trades.")
     st.divider()
     st.caption(
-        "BRTI is displayed from Kalshi's CF Benchmarks passthrough. "
-        "Technical indicators below still use Coinbase BTC-USD candles."
+        "BRTI momentum is calculated from Kalshi's CF Benchmarks values. "
+        "Coinbase candles provide a separate spot-market confirmation."
     )
 
 # ---------------------------------------------------------------------
@@ -298,7 +339,7 @@ def get_klines():
         ],
     )
 
-    for column in ["open", "high", "low", "open", "close", "volume"]:
+    for column in ["open", "high", "low", "close", "volume"]:
         frame[column] = pd.to_numeric(frame[column], errors="coerce")
 
     frame["open_time"] = pd.to_numeric(frame["open_time"], errors="coerce")
@@ -325,7 +366,7 @@ def logistic(value):
     return 1 / (1 + math.exp(-max(-8, min(8, value))))
 
 
-def analyze(frame, market):
+def analyze(frame, market, brti):
     close = frame["close"]
     volume = frame["volume"]
 
@@ -372,16 +413,63 @@ def analyze(frame, market):
         * max(0, min(1, (volume_ratio - 0.8) / 1.5))
     )
 
-    score = (
-        0.25 * momentum_1m
-        + 0.30 * momentum_5m
-        + 0.20 * ema_signal
-        + 0.15 * rsi_signal
-        + 0.10 * volume_signal
-    )
+    # BRTI momentum is calculated from the official reference-index records.
+    # Keep the normalization deliberately conservative; this is an experimental
+    # directional score, not a calibrated probability.
+    brti = brti or {}
+    brti_1m = brti.get("1m")
+    brti_5m = brti.get("5m")
+    brti_15m = brti.get("15m")
+
+    def normalized_return(value, divisor):
+        if value is None:
+            return 0.0
+        return max(-1.0, min(1.0, float(value) / divisor))
+
+    brti_signal_1m = normalized_return(brti_1m, 0.08)
+    brti_signal_5m = normalized_return(brti_5m, 0.18)
+    brti_signal_15m = normalized_return(brti_15m, 0.35)
+    brti_available = all(v is not None for v in (brti_1m, brti_5m, brti_15m))
+    brti_fresh = bool(brti.get("fresh", False))
+
+    if brti_available:
+        score = (
+            0.18 * momentum_1m
+            + 0.20 * momentum_5m
+            + 0.12 * ema_signal
+            + 0.08 * rsi_signal
+            + 0.04 * volume_signal
+            + 0.14 * brti_signal_1m
+            + 0.14 * brti_signal_5m
+            + 0.10 * brti_signal_15m
+        )
+    else:
+        # Without all three BRTI horizons, retain a conservative fallback score,
+        # but the confirmation gate below will not permit a strong signal.
+        score = (
+            0.25 * momentum_1m
+            + 0.30 * momentum_5m
+            + 0.20 * ema_signal
+            + 0.15 * rsi_signal
+            + 0.10 * volume_signal
+        )
 
     p_up = 0.5 + 0.49 * (2 * logistic(score * 2.4) - 1)
     p_down = 1 - p_up
+
+    checks = {
+        "BRTI 1m": brti_1m,
+        "BRTI 5m": brti_5m,
+        "BRTI 15m": brti_15m,
+        "Coinbase 1m": ret1,
+        "Coinbase 5m": ret5,
+        "EMA 9 above EMA 21": ema_gap,
+        "RSI above 50": rsi_now - 50,
+    }
+    up_confirmations = sum(v is not None and v > 0 for v in checks.values())
+    down_confirmations = sum(v is not None and v < 0 for v in checks.values())
+    brti_up_confirmed = brti_available and brti_fresh and brti_1m > 0 and brti_5m > 0
+    brti_down_confirmed = brti_available and brti_fresh and brti_1m < 0 and brti_5m < 0
 
     return {
         "spot": spot,
@@ -396,6 +484,16 @@ def analyze(frame, market):
         "score": score,
         "p_up": p_up,
         "p_down": p_down,
+        "brti_1m": brti_1m,
+        "brti_5m": brti_5m,
+        "brti_15m": brti_15m,
+        "brti_fresh": brti_fresh,
+        "brti_age_seconds": brti.get("age_seconds") if brti else None,
+        "brti_available": brti_available,
+        "up_confirmations": up_confirmations,
+        "down_confirmations": down_confirmations,
+        "brti_up_confirmed": brti_up_confirmed,
+        "brti_down_confirmed": brti_down_confirmed,
     }
 
 
@@ -435,7 +533,7 @@ try:
         st.error("Not enough Coinbase candles to calculate indicators.")
         st.stop()
 
-    analysis = analyze(candles, market)
+    analysis = analyze(candles, market, brti_momentum)
 
 except requests.RequestException as exc:
     st.error(f"Could not load market or Coinbase candle data: {exc}")
@@ -491,25 +589,42 @@ left_column.metric("UP estimate", f"{p_up:.1f}%")
 right_column.metric("DOWN estimate", f"{p_down:.1f}%")
 st.progress(int(round(max(p_up, p_down))))
 
-if p_up >= threshold:
+up_confirmed = (
+    analysis["brti_up_confirmed"] and analysis["up_confirmations"] >= 5
+)
+down_confirmed = (
+    analysis["brti_down_confirmed"] and analysis["down_confirmations"] >= 5
+)
+
+if p_up >= threshold and up_confirmed:
     st.success(
-        f"UP bias crosses your {threshold}% heuristic threshold."
+        f"CONFIRMED UP BIAS: {analysis['up_confirmations']}/7 directional checks agree, "
+        "including BRTI 1m and 5m. This is still an experimental signal."
     )
-elif p_down >= threshold:
+elif p_down >= threshold and down_confirmed:
     st.error(
-        f"DOWN bias crosses your {threshold}% heuristic threshold."
+        f"CONFIRMED DOWN BIAS: {analysis['down_confirmations']}/7 directional checks agree, "
+        "including BRTI 1m and 5m. This is still an experimental signal."
+    )
+elif not analysis["brti_available"] or not analysis["brti_fresh"]:
+    st.info(
+        "WAIT: BRTI history is incomplete or stale. A strong signal is disabled "
+        "until fresh 1m, 5m, and 15m benchmark readings are available."
     )
 else:
     st.info(
-        f"No strong signal: neither direction reaches your {threshold}% threshold."
+        f"WAIT / NO STRONG SIGNAL: {analysis['up_confirmations']}/7 checks favor UP "
+        f"and {analysis['down_confirmations']}/7 favor DOWN. The {threshold}% score "
+        "threshold and multi-indicator confirmation must both be satisfied."
     )
 
 st.warning(
-    "These percentages are a provisional heuristic score transformed into "
-    "a percentage-like display. They are NOT calibrated probabilities, "
-    "verified win rates, or evidence of a trading edge. The indicators and "
-    "spot price below use Coinbase candles, not BRTI candles. The BRTI feed "
-    "is displayed separately and is not yet used in the prediction calculation."
+    "UP/DOWN percentages are experimental heuristic scores, NOT calibrated "
+    "probabilities, verified win rates, or evidence of a trading edge. BRTI "
+    "momentum is now included alongside Coinbase momentum and technical "
+    "indicators. A strong signal additionally requires fresh BRTI 1m and 5m "
+    "agreement plus at least 5 of 7 directional checks. Validate against actual "
+    "Kalshi settlements before considering any manual trade."
 )
 
 st.divider()
@@ -518,6 +633,10 @@ st.subheader("Technical readings")
 indicator_rows = [
     ("1-minute momentum", f'{analysis["ret1"]:+.4f}%'),
     ("5-minute momentum", f'{analysis["ret5"]:+.4f}%'),
+    ("BRTI 1-minute momentum", f'{analysis["brti_1m"]:+.4f}%' if analysis["brti_1m"] is not None else "Unavailable"),
+    ("BRTI 5-minute momentum", f'{analysis["brti_5m"]:+.4f}%' if analysis["brti_5m"] is not None else "Unavailable"),
+    ("BRTI 15-minute momentum", f'{analysis["brti_15m"]:+.4f}%' if analysis["brti_15m"] is not None else "Unavailable"),
+    ("Directional confirmations", f'{analysis["up_confirmations"]}/7 UP · {analysis["down_confirmations"]}/7 DOWN'),
     ("RSI (14)", f'{analysis["rsi"]:.1f}'),
     ("EMA 9", money(analysis["ema9"])),
     ("EMA 21", money(analysis["ema21"])),
