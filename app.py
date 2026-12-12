@@ -187,7 +187,7 @@ st.subheader(market.get("title") or market.get("ticker", "Current BTC market"))
 st.caption(f"Market: {market.get('ticker','—')}  ·  Closes: {close_time.astimezone().strftime('%I:%M:%S %p %Z')}")
 
 c1, c2 = st.columns(2)
-c1.metric("BTC spot (Binance)", money(a["spot"]))
+c1.metric("BTC spot (Coinbase)", money(a["spot"]))
 c2.metric("Time remaining", f"{mins:02d}:{secs:02d}")
 
 if a["target"] is not None:
