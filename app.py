@@ -91,8 +91,32 @@ try:
     brti_response = get_brti_data()
 
     st.success("Successfully connected to Kalshi BRTI API")
+payload = brti_response.get("payload", [])
 
-    st.json(brti_response)
+if payload:
+    latest = payload[-1]
+
+    brti_price = float(latest["value"])
+
+    brti_time = datetime.fromtimestamp(
+        latest["time"] / 1000,
+        tz=timezone.utc
+    )
+
+    st.metric(
+        "Official BRTI Bitcoin Price",
+        f"${brti_price:,.2f}"
+    )
+
+    st.caption(
+        f"Latest benchmark reading: {brti_time}"
+    )
+
+    st.success(
+        f"Received {len(payload):,} benchmark readings"
+    )
+else:
+    st.warning("No benchmark readings returned.")
 
 except Exception as e:
     st.error("BRTI connection test failed")
