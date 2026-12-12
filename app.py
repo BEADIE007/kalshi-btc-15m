@@ -369,6 +369,13 @@ with st.sidebar:
     st.header("Settings")
     threshold = st.slider("Strong signal threshold", 50, 90, 70, 1)
     refresh = st.selectbox("Refresh interval", [15, 30, 60], index=0)
+    opening_window = st.selectbox(
+        "Opening prediction capture window",
+        [30, 45, 60, 90],
+        index=2,
+        format_func=lambda value: f"{value} seconds after market opens",
+        help="Only markets first observed within this window receive an opening prediction. Later snapshots are not mislabeled as opening calls.",
+    )
     st.caption("This dashboard is read-only and never places trades.")
     st.divider()
     st.caption(
@@ -635,6 +642,21 @@ seconds_remaining = max(
 )
 minutes_remaining, seconds_remaining_part = divmod(seconds_remaining, 60)
 
+# KXBTC15M markets run for 15 minutes. Prefer Kalshi's explicit open_time;
+# if it is absent, infer it from close_time minus 15 minutes and label that basis.
+market_open_time = parse_dt(market.get("open_time"))
+open_time_basis = "Kalshi open_time"
+if market_open_time is None:
+    market_open_time = close_time - pd.Timedelta(minutes=15)
+    open_time_basis = "inferred from close_time minus 15 minutes"
+
+now_utc = datetime.now(timezone.utc)
+seconds_since_open = max(0.0, (now_utc - market_open_time).total_seconds())
+opening_window_active = (
+    market_open_time <= now_utc
+    and seconds_since_open <= opening_window
+)
+
 st.subheader(market.get("title") or market.get("ticker", "Current BTC market"))
 st.caption(
     f"Market: {market.get('ticker', '—')} · "
@@ -665,6 +687,24 @@ else:
     )
 
 st.divider()
+st.subheader("15-minute opening prediction")
+
+opening_col1, opening_col2 = st.columns(2)
+opening_col1.metric("Time since market opened", f"{int(seconds_since_open)} sec")
+opening_col2.metric("Opening capture window", f"{opening_window} sec")
+st.caption(f"Market open-time source: {open_time_basis}")
+
+if opening_window_active:
+    st.info(
+        "Opening window is active. The first saved snapshot for this ticker "
+        "will be locked as its opening prediction."
+    )
+else:
+    st.warning(
+        "Opening prediction window is closed or has not started. "
+        "This market will not be logged as a fresh opening prediction."
+    )
+
 st.subheader("Directional estimate")
 
 p_up = analysis["p_up"] * 100
@@ -704,26 +744,29 @@ else:
         "threshold and multi-indicator confirmation must both be satisfied."
     )
 
-# Save exactly one first-seen prediction per Kalshi market. WAIT calls are
-# recorded too, but are excluded from directional accuracy calculations.
+# Save exactly one opening snapshot per Kalshi market. A market is only
+# eligible during the configured opening window; later observations are not
+# mislabeled as opening predictions. The Apps Script deduplicates by ticker.
 history_url, history_token = history_config()
-if history_url and history_token:
-    predicted_direction = "WAIT"
-    signal_status = "WAIT"
-    if p_up >= threshold and up_confirmed:
-        predicted_direction = "UP"
-        signal_status = "CONFIRMED"
-    elif p_down >= threshold and down_confirmed:
-        predicted_direction = "DOWN"
-        signal_status = "CONFIRMED"
+opening_prediction_saved = False
+opening_prediction_duplicate = False
+opening_direction = "WAIT"
+opening_status = "OPENING_WAIT"
+if p_up >= threshold and up_confirmed:
+    opening_direction = "UP"
+    opening_status = "OPENING_CONFIRMED"
+elif p_down >= threshold and down_confirmed:
+    opening_direction = "DOWN"
+    opening_status = "OPENING_CONFIRMED"
 
+if history_url and history_token and opening_window_active:
     prediction_row = {
         "ticker": str(market.get("ticker", "")),
         "captured_utc": datetime.now(timezone.utc).isoformat(),
         "market_close_utc": close_time.astimezone(timezone.utc).isoformat(),
         "seconds_to_close": int(max(0, (close_time - datetime.now(timezone.utc)).total_seconds())),
-        "predicted_direction": predicted_direction,
-        "signal_status": signal_status,
+        "predicted_direction": opening_direction,
+        "signal_status": opening_status,
         "up_score_pct": round(p_up, 2),
         "down_score_pct": round(p_down, 2),
         "directional_score": round(float(analysis["score"]), 5),
@@ -740,11 +783,41 @@ if history_url and history_token:
         "settled_utc": "",
     }
     try:
-        history_post("record", prediction=prediction_row)
+        record_result = history_post("record", prediction=prediction_row)
+        opening_prediction_saved = bool(record_result.get("recorded"))
+        opening_prediction_duplicate = bool(record_result.get("duplicate"))
     except Exception as exc:
-        st.warning(f"Prediction history could not be saved: {exc}")
+        st.warning(f"Opening prediction could not be saved: {exc}")
+elif not history_url or not history_token:
+    st.info(
+        "Opening prediction history is not configured. Set PREDICTION_LOG_URL "
+        "and PREDICTION_LOG_TOKEN in Streamlit Secrets."
+    )
+
+if opening_window_active:
+    st.markdown("#### Opening call")
+    if opening_direction == "UP" and opening_status == "CONFIRMED":
+        st.success(f"LOCKED OPENING PREDICTION: UP · {p_up:.1f}% heuristic score")
+    elif opening_direction == "DOWN" and opening_status == "CONFIRMED":
+        st.error(f"LOCKED OPENING PREDICTION: DOWN · {p_down:.1f}% heuristic score")
+    else:
+        st.warning(
+            f"OPENING CALL: NO BET / WAIT · UP {p_up:.1f}% · DOWN {p_down:.1f}%. "
+            "The threshold and confirmation checks were not both met."
+        )
+    if opening_prediction_saved:
+        st.caption("This market's opening snapshot has been sent to Google Sheets. It will not be overwritten.")
+    elif opening_prediction_duplicate:
+        st.caption(
+            "This ticker already has a row in Google Sheets, so the logger did not "
+            "overwrite it. The next new 15-minute market will provide a clean opening record."
+        )
 else:
-    st.info("Historical tracking is not configured yet. Set PREDICTION_LOG_URL and PREDICTION_LOG_TOKEN in Streamlit Secrets to begin saving results.")
+    st.info(
+        "No new opening call is available for this market. The dashboard will "
+        "wait for the next 15-minute market rather than treating a late reading "
+        "as an opening prediction."
+    )
 
 st.warning(
     "UP/DOWN percentages are experimental heuristic scores, NOT calibrated "
@@ -756,7 +829,7 @@ st.warning(
 )
 
 st.divider()
-st.subheader("Historical prediction performance")
+st.subheader("Opening-prediction historical performance")
 if history_url and history_token:
     try:
         history_rows = load_history_and_sync()
@@ -775,7 +848,11 @@ if history_url and history_token:
             else:
                 wins = losses = evaluated = 0
                 accuracy = 0.0
-            confirmed = directional[directional["signal_status"].astype(str).str.upper() == "CONFIRMED"]
+            confirmed = directional[
+                directional["signal_status"].astype(str).str.upper().isin(
+                    ["CONFIRMED", "OPENING_CONFIRMED"]
+                )
+            ]
             if not confirmed.empty:
                 cvals = confirmed["correct"].astype(str).str.upper()
                 cwins = int((cvals == "TRUE").sum())
@@ -795,7 +872,7 @@ if history_url and history_token:
             st.caption(f"WAIT calls recorded: {waits}. WAIT calls are not counted as directional wins or losses.")
             display_cols = [c for c in ["ticker", "captured_utc", "predicted_direction", "up_score_pct", "down_score_pct", "market_result", "correct"] if c in history_df.columns]
             st.dataframe(history_df[display_cols].tail(25).iloc[::-1], use_container_width=True, hide_index=True)
-            st.caption("Accuracy is calculated only from settled UP/DOWN calls. A WAIT is not counted as a win or loss. Results are descriptive, not proof of a trading edge.")
+            st.caption("Accuracy includes settled directional calls. Confirmed accuracy includes legacy CONFIRMED and new OPENING_CONFIRMED calls. WAIT calls are not counted as wins or losses. Results are descriptive, not proof of a trading edge.")
     except Exception as exc:
         st.error(f"Historical tracking is connected but returned an error: {exc}")
 else:
