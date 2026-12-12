@@ -87,11 +87,9 @@ st.title("₿ Bitcoin · Kalshi 15-minute predictor")
 
 st.subheader("Official CF Benchmarks Connection")
 
-try:
-    st.subheader("Official CF Benchmarks Connection")
+try:st.subheader("Official CF Benchmarks Connection")
 
-try:
-    brti_response = get_brti_data()
+try:brti_response = get_brti_data()
     payload = brti_response.get("payload", [])
 
     if payload:
