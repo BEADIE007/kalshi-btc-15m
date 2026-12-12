@@ -277,6 +277,92 @@ def show_brti_section():
 brti_momentum = show_brti_section()
 
 # ---------------------------------------------------------------------
+# Persistent prediction history (Google Sheets via Apps Script)
+# ---------------------------------------------------------------------
+def history_config():
+    try:
+        url = str(st.secrets.get("PREDICTION_LOG_URL", "")).strip()
+        token = str(st.secrets.get("PREDICTION_LOG_TOKEN", "")).strip()
+        return url, token
+    except Exception:
+        return "", ""
+
+
+def history_post(action, **payload):
+    url, token = history_config()
+    if not url or not token:
+        return {"ok": False, "error": "Prediction history is not configured."}
+    response = requests.post(
+        url,
+        json={"action": action, "token": token, **payload},
+        timeout=12,
+    )
+    response.raise_for_status()
+    data = response.json()
+    if not data.get("ok"):
+        raise RuntimeError(data.get("error", "History service returned an error."))
+    return data
+
+
+def kalshi_market_result(ticker):
+    """Read the public market result; try the historical endpoint if archived."""
+    urls = [
+        f"{KALSHI_API_ROOT}/markets/{ticker}",
+        f"{KALSHI_API_ROOT}/historical/markets/{ticker}",
+    ]
+    for url in urls:
+        try:
+            response = requests.get(url, timeout=10, headers={"User-Agent": "BTC15mResearchDashboard/1.0"})
+            if response.status_code == 404:
+                continue
+            response.raise_for_status()
+            market_data = response.json().get("market", {})
+            result = str(market_data.get("result", "")).lower()
+            if result in ("yes", "no", "void"):
+                return result
+            return ""
+        except requests.RequestException:
+            continue
+    return ""
+
+
+def load_history_and_sync():
+    """Load saved rows and update pending markets when Kalshi publishes results."""
+    data = history_post("list")
+    rows = data.get("rows", [])
+    now_utc = datetime.now(timezone.utc)
+    pending = []
+    for row in rows:
+        if str(row.get("market_result", "")).strip():
+            continue
+        close_text = str(row.get("market_close_utc", ""))
+        try:
+            close_dt = datetime.fromisoformat(close_text.replace("Z", "+00:00"))
+            if close_dt.tzinfo is None:
+                close_dt = close_dt.replace(tzinfo=timezone.utc)
+            # Give Kalshi a short grace period to publish the final result.
+            if (now_utc - close_dt).total_seconds() >= 20:
+                pending.append(row)
+        except (ValueError, TypeError):
+            continue
+    # Limit each refresh's work to the newest 20 markets ready for settlement.
+    for row in pending[-20:]:
+        ticker = str(row.get("ticker", ""))
+        if not ticker:
+            continue
+        result = kalshi_market_result(ticker)
+        if result:
+            try:
+                history_post("settle", ticker=ticker, market_result=result)
+            except Exception as exc:
+                st.warning(f"Could not save settlement for {ticker}: {exc}")
+    if pending:
+        data = history_post("list")
+        rows = data.get("rows", [])
+    return rows
+
+
+# ---------------------------------------------------------------------
 # User controls
 # ---------------------------------------------------------------------
 with st.sidebar:
@@ -618,6 +704,48 @@ else:
         "threshold and multi-indicator confirmation must both be satisfied."
     )
 
+# Save exactly one first-seen prediction per Kalshi market. WAIT calls are
+# recorded too, but are excluded from directional accuracy calculations.
+history_url, history_token = history_config()
+if history_url and history_token:
+    predicted_direction = "WAIT"
+    signal_status = "WAIT"
+    if p_up >= threshold and up_confirmed:
+        predicted_direction = "UP"
+        signal_status = "CONFIRMED"
+    elif p_down >= threshold and down_confirmed:
+        predicted_direction = "DOWN"
+        signal_status = "CONFIRMED"
+
+    prediction_row = {
+        "ticker": str(market.get("ticker", "")),
+        "captured_utc": datetime.now(timezone.utc).isoformat(),
+        "market_close_utc": close_time.astimezone(timezone.utc).isoformat(),
+        "seconds_to_close": int(max(0, (close_time - datetime.now(timezone.utc)).total_seconds())),
+        "predicted_direction": predicted_direction,
+        "signal_status": signal_status,
+        "up_score_pct": round(p_up, 2),
+        "down_score_pct": round(p_down, 2),
+        "directional_score": round(float(analysis["score"]), 5),
+        "up_confirmations": int(analysis["up_confirmations"]),
+        "down_confirmations": int(analysis["down_confirmations"]),
+        "brti_1m_pct": analysis["brti_1m"] if analysis["brti_1m"] is not None else "",
+        "brti_5m_pct": analysis["brti_5m"] if analysis["brti_5m"] is not None else "",
+        "brti_15m_pct": analysis["brti_15m"] if analysis["brti_15m"] is not None else "",
+        "brti_fresh": str(bool(analysis["brti_fresh"])),
+        "coinbase_spot": round(float(analysis["spot"]), 2),
+        "kalshi_target": round(float(analysis["target"]), 2) if analysis["target"] is not None else "",
+        "market_result": "",
+        "correct": "",
+        "settled_utc": "",
+    }
+    try:
+        history_post("record", prediction=prediction_row)
+    except Exception as exc:
+        st.warning(f"Prediction history could not be saved: {exc}")
+else:
+    st.info("Historical tracking is not configured yet. Set PREDICTION_LOG_URL and PREDICTION_LOG_TOKEN in Streamlit Secrets to begin saving results.")
+
 st.warning(
     "UP/DOWN percentages are experimental heuristic scores, NOT calibrated "
     "probabilities, verified win rates, or evidence of a trading edge. BRTI "
@@ -626,6 +754,52 @@ st.warning(
     "agreement plus at least 5 of 7 directional checks. Validate against actual "
     "Kalshi settlements before considering any manual trade."
 )
+
+st.divider()
+st.subheader("Historical prediction performance")
+if history_url and history_token:
+    try:
+        history_rows = load_history_and_sync()
+        history_df = pd.DataFrame(history_rows)
+        if history_df.empty:
+            st.info("History is connected. The first market prediction will be saved automatically.")
+        else:
+            settled = history_df[history_df["market_result"].astype(str).str.lower().isin(["yes", "no", "void"])].copy()
+            directional = settled[settled["predicted_direction"].astype(str).str.upper().isin(["UP", "DOWN"])].copy()
+            if not directional.empty:
+                correct_values = directional["correct"].astype(str).str.upper()
+                wins = int((correct_values == "TRUE").sum())
+                losses = int((correct_values == "FALSE").sum())
+                evaluated = wins + losses
+                accuracy = (wins / evaluated * 100) if evaluated else 0.0
+            else:
+                wins = losses = evaluated = 0
+                accuracy = 0.0
+            confirmed = directional[directional["signal_status"].astype(str).str.upper() == "CONFIRMED"]
+            if not confirmed.empty:
+                cvals = confirmed["correct"].astype(str).str.upper()
+                cwins = int((cvals == "TRUE").sum())
+                closses = int((cvals == "FALSE").sum())
+                ctotal = cwins + closses
+                caccuracy = cwins / ctotal * 100 if ctotal else 0.0
+            else:
+                cwins = closses = ctotal = 0
+                caccuracy = 0.0
+            waits = int((history_df["predicted_direction"].astype(str).str.upper() == "WAIT").sum())
+            pending_count = int((history_df["market_result"].astype(str).str.strip() == "").sum())
+            m1, m2, m3, m4 = st.columns(4)
+            m1.metric("Directional accuracy", f"{accuracy:.1f}%", f"{wins}W / {losses}L")
+            m2.metric("Confirmed accuracy", f"{caccuracy:.1f}%", f"{cwins}W / {closses}L")
+            m3.metric("Markets recorded", f"{len(history_df)}")
+            m4.metric("Pending settlement", f"{pending_count}")
+            st.caption(f"WAIT calls recorded: {waits}. WAIT calls are not counted as directional wins or losses.")
+            display_cols = [c for c in ["ticker", "captured_utc", "predicted_direction", "up_score_pct", "down_score_pct", "market_result", "correct"] if c in history_df.columns]
+            st.dataframe(history_df[display_cols].tail(25).iloc[::-1], use_container_width=True, hide_index=True)
+            st.caption("Accuracy is calculated only from settled UP/DOWN calls. A WAIT is not counted as a win or loss. Results are descriptive, not proof of a trading edge.")
+    except Exception as exc:
+        st.error(f"Historical tracking is connected but returned an error: {exc}")
+else:
+    st.info("Connect the Google Sheet logger to start saving predictions and tracking settlements.")
 
 st.divider()
 st.subheader("Technical readings")
@@ -686,4 +860,3 @@ except ImportError:
         "Automatic refresh is unavailable. Install streamlit-autorefresh "
         "in requirements.txt to enable it."
     )
-
