@@ -1,3 +1,4 @@
+from cryptography.hazmat.primitives.asymmetric import rsa, ed25519
 import json
 import time
 import base64
@@ -15,6 +16,62 @@ import streamlit as st
 st.set_page_config(page_title="BTC 15m Kalshi Predictor", page_icon="₿", layout="centered")
 
 KALSHI = "https://external-api.kalshi.com/trade-api/v2"
+
+def kalshi_signed_headers(method, path):
+    key_id = st.secrets["KALSHI_API_KEY_ID"]
+    pem = st.secrets["KALSHI_PRIVATE_KEY"]
+
+    private_key = serialization.load_pem_private_key(
+        pem.encode("utf-8"),
+        password=None
+    )
+
+    timestamp = str(int(time.time() * 1000))
+
+    message = f"{timestamp}{method.upper()}{path}".encode("utf-8")
+
+    if isinstance(private_key, ed25519.Ed25519PrivateKey):
+        signature = private_key.sign(message)
+
+    elif isinstance(private_key, rsa.RSAPrivateKey):
+        signature = private_key.sign(
+            message,
+            padding.PSS(
+                mgf=padding.MGF1(hashes.SHA256()),
+                salt_length=padding.PSS.DIGEST_LENGTH
+            ),
+            hashes.SHA256()
+        )
+
+    else:
+        raise ValueError("Unsupported Kalshi private key type")
+
+    encoded_signature = base64.b64encode(
+        signature
+    ).decode("utf-8")
+
+    return {
+        "KALSHI-ACCESS-KEY": key_id,
+        "KALSHI-ACCESS-SIGNATURE": encoded_signature,
+        "KALSHI-ACCESS-TIMESTAMP": timestamp
+    }
+
+def get_brti_data():
+    path = "/trade-api/v2/cfbenchmarks/values"
+
+    headers = kalshi_signed_headers("GET", path)
+
+    response = requests.get(
+        "https://external-api.kalshi.com" + path,
+        params={"id": "BRTI"},
+        headers=headers,
+        timeout=15
+    )
+
+    response.raise_for_status()
+
+    return response.json()
+
 BINANCE = "https://api.binance.com/api/v3"
 
 st.markdown("""
@@ -27,6 +84,20 @@ div[data-testid="stAlert"] {border-radius: 12px;}
 """, unsafe_allow_html=True)
 
 st.title("₿ Bitcoin · Kalshi 15-minute predictor")
+
+st.subheader("Official CF Benchmarks Connection")
+
+try:
+    brti_response = get_brti_data()
+
+    st.success("Successfully connected to Kalshi BRTI API")
+
+    st.json(brti_response)
+
+except Exception as e:
+    st.error("BRTI connection test failed")
+    st.write(str(e))
+
 st.caption("Read-only research dashboard • Manual trading only • Refreshes every 15 seconds")
 
 with st.sidebar:
