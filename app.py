@@ -87,37 +87,33 @@ st.title("₿ Bitcoin · Kalshi 15-minute predictor")
 
 st.subheader("Official CF Benchmarks Connection")
 
-try:st.subheader("Official CF Benchmarks Connection")
 
-try:brti_response = get_brti_data()
+st.subheader("Official CF Benchmarks Connection")
+
+try:
+    brti_response = get_brti_data()
     payload = brti_response.get("payload", [])
 
-    if payload:
+    if not payload:
+        st.warning("No BRTI readings returned.")
+    else:
         latest = payload[-1]
 
         brti_price = float(latest["value"])
 
-        brti_time = datetime.fromtimestamp(
-            latest["time"] / 1000,
-            tz=timezone.utc
-        )
-
-        st.success("Successfully connected to Kalshi BRTI API")
+        st.success("BRTI connection successful")
 
         st.metric(
-            "Official BRTI Bitcoin Price",
+            "Official Bitcoin Benchmark",
             f"${brti_price:,.2f}"
         )
 
-        st.caption(f"Latest benchmark reading: {brti_time}")
-        st.success(f"Received {len(payload):,} benchmark readings")
-
-    else:
-        st.warning("No benchmark readings returned.")
+        st.write("Readings received:", len(payload))
 
 except Exception as e:
-    st.error("BRTI connection test failed")
-    st.write(str(e))
+    st.error("BRTI connection failed")
+    st.code(str(e))
+
 
 
     
