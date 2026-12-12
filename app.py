@@ -41,23 +41,56 @@ def get_markets():
     r.raise_for_status()
     return r.json().get("markets", [])
 
-@st.cache_data(ttl=8, show_spinner=False)
+
+@st.cache_data(ttl=10, show_spinner=False)
 def get_klines():
+    url = "https://api.exchange.coinbase.com/products/BTC-USD/candles"
+
+    params = {
+        "granularity": 60
+    }
+
+    headers = {
+        "Accept": "application/json",
+        "User-Agent": "BTC15mResearchDashboard/1.0"
+    }
+
     r = requests.get(
-        f"{BINANCE}/klines",
-        params={"symbol": "BTCUSDT", "interval": "1m", "limit": 100},
-        timeout=12,
-        headers={"User-Agent": "BTC15mResearchDashboard/1.0"}
+        url,
+        params=params,
+        headers=headers,
+        timeout=12
     )
+
     r.raise_for_status()
     data = r.json()
-    df = pd.DataFrame(data, columns=[
-        "open_time","open","high","low","close","volume","close_time",
-        "quote_volume","trades","taker_buy_base","taker_buy_quote","ignore"
-    ])
-    for col in ["open","high","low","close","volume"]:
+
+    if not data or not isinstance(data, list):
+        raise ValueError("No Coinbase candle data returned")
+
+    df = pd.DataFrame(
+        data,
+        columns=[
+            "open_time",
+            "low",
+            "high",
+            "open",
+            "close",
+            "volume"
+        ]
+    )
+
+    for col in ["open", "high", "low", "close", "volume"]:
         df[col] = pd.to_numeric(df[col], errors="coerce")
-    return df.dropna()
+
+    df["open_time"] = pd.to_numeric(df["open_time"])
+
+    # Coinbase returns newest candles first.
+    # Sort oldest to newest for indicator calculations.
+    df = df.sort_values("open_time")
+
+    return df.tail(100).reset_index(drop=True)
+
 
 def parse_dt(value):
     if not value:
