@@ -385,8 +385,8 @@ with st.sidebar:
     refresh = st.selectbox("Refresh interval", [15, 30, 60], index=0)
     opening_window = st.selectbox(
         "Opening prediction capture window",
-        [30, 45, 60, 90, 120],
-        index=4,
+        [60, 90, 120, 150, 180],
+        index=2,
         format_func=lambda value: f"{value} seconds after market opens",
         help="Only markets first observed within this window receive an opening prediction. Later snapshots are not mislabeled as opening calls.",
     )
@@ -396,9 +396,6 @@ with st.sidebar:
         "BRTI momentum is calculated from Kalshi's CF Benchmarks values. "
         "Coinbase candles provide a separate spot-market confirmation."
     )
-
-from streamlit_autorefresh import st_autorefresh
-st_autorefresh(interval=refresh * 1000, key="btc_refresh")
 
 # ---------------------------------------------------------------------
 # Market and candle data
@@ -482,6 +479,19 @@ def analyze(frame, market, brti):
 
     ema9 = close.ewm(span=9, adjust=False).mean()
     ema21 = close.ewm(span=21, adjust=False).mean()
+
+    # MACD (12, 26, 9) using one-minute Coinbase closes.
+    ema12 = close.ewm(span=12, adjust=False).mean()
+    ema26 = close.ewm(span=26, adjust=False).mean()
+    macd_line = ema12 - ema26
+    macd_signal_line = macd_line.ewm(span=9, adjust=False).mean()
+    macd_histogram = macd_line - macd_signal_line
+
+    # Approximate VWAP over the most recent candles returned by Coinbase.
+    typical_price = (frame["high"] + frame["low"] + close) / 3
+    cumulative_volume = volume.cumsum()
+    vwap_series = (typical_price * volume).cumsum() / cumulative_volume.replace(0, np.nan)
+    vwap_now = float(vwap_series.iloc[-1]) if pd.notna(vwap_series.iloc[-1]) else float(close.iloc[-1])
 
     rsi_series = rsi(close)
     rsi_now = float(rsi_series.iloc[-1]) if pd.notna(rsi_series.iloc[-1]) else 50.0
@@ -590,6 +600,11 @@ def analyze(frame, market, brti):
         "ret5": ret5 * 100,
         "ema9": float(ema9.iloc[-1]),
         "ema21": float(ema21.iloc[-1]),
+        "macd": float(macd_line.iloc[-1]),
+        "macd_signal": float(macd_signal_line.iloc[-1]),
+        "macd_histogram": float(macd_histogram.iloc[-1]),
+        "vwap": vwap_now,
+        "vwap_distance_pct": ((spot / vwap_now) - 1) * 100 if vwap_now > 0 else 0.0,
         "vol_ratio": volume_ratio,
         "score": score,
         "p_up": p_up,
@@ -704,6 +719,20 @@ else:
         "Kalshi did not return a numeric floor_strike for this market. "
         "Verify the contract's settlement rules before relying on this signal."
     )
+
+st.divider()
+st.subheader("Technical indicators")
+indicator_cols = st.columns(4)
+indicator_cols[0].metric("RSI (14)", f"{analysis['rsi']:.1f}", "Overbought" if analysis["rsi"] >= 70 else "Oversold" if analysis["rsi"] <= 30 else "Neutral")
+indicator_cols[1].metric("MACD (12, 26, 9)", f"{analysis['macd']:.2f}", "Bullish" if analysis["macd_histogram"] > 0 else "Bearish" if analysis["macd_histogram"] < 0 else "Flat")
+indicator_cols[2].metric("MACD histogram", f"{analysis['macd_histogram']:.2f}")
+indicator_cols[3].metric("100-candle VWAP", money(analysis["vwap"]), f"{analysis['vwap_distance_pct']:+.3f}% vs VWAP")
+st.caption(
+    "RSI measures momentum; MACD compares moving averages; VWAP is an approximate "
+    "volume-weighted average over the latest Coinbase candles returned. These new "
+    "indicators are displayed for analysis only and do not change the existing "
+    "directional score or confirmation rules."
+)
 
 st.divider()
 st.subheader("15-minute opening prediction")
@@ -951,4 +980,17 @@ st.caption(
     "Read-only dashboard. Verify the exact Kalshi market rules and settlement "
     "benchmark before making any manual trading decision."
 )
+
+# ---------------------------------------------------------------------
+# Automatic refresh
+# ---------------------------------------------------------------------
+try:
+    from streamlit_autorefresh import st_autorefresh
+
+    st_autorefresh(interval=refresh * 1000, key="btc_refresh")
+except ImportError:
+    st.caption(
+        "Automatic refresh is unavailable. Install streamlit-autorefresh "
+        "in requirements.txt to enable it."
+    )
 
