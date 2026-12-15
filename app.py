@@ -381,6 +381,7 @@ def load_history_and_sync():
 # User controls
 # ---------------------------------------------------------------------
 with st.sidebar:
+    st_autorefresh(interval=refresh * 1000, key="dashboard_autorefresh")
     st.header("Settings")
     threshold = st.slider("Strong signal threshold", 50, 90, 70, 1)
     refresh = st.selectbox("Refresh interval", [15, 30, 60], index=0)
