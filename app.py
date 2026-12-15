@@ -212,8 +212,8 @@ def show_brti_section():
                 "Kalshi returned a response, but no BRTI records were found "
                 "in data.payload. Expand the diagnostic details below."
             )
-            with st.expander("BRTI response structure"):
-                  st.write("Top-level keys:", list(response_json.keys()))
+           with st.expander("BRTI response structure"):
+                st.write("Top-level keys:", list(response_json.keys()))
                 st.json(response_json)
             return None
 
