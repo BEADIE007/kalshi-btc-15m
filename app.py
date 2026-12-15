@@ -385,8 +385,8 @@ with st.sidebar:
     refresh = st.selectbox("Refresh interval", [15, 30, 60], index=0)
     opening_window = st.selectbox(
         "Opening prediction capture window",
-        [30, 45, 60, 90],
-        index=2,
+        [30, 45, 60, 90, 120],
+        index=4,
         format_func=lambda value: f"{value} seconds after market opens",
         help="Only markets first observed within this window receive an opening prediction. Later snapshots are not mislabeled as opening calls.",
     )
@@ -951,3 +951,4 @@ st.caption(
     "Read-only dashboard. Verify the exact Kalshi market rules and settlement "
     "benchmark before making any manual trading decision."
 )
+
