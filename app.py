@@ -27,7 +27,7 @@ COINBASE_CANDLES_URL = (
 
 st.markdown(
     """
- <style>
+    <style>
     .block-container {
         max-width: 760px;
         padding-top: 1rem;
@@ -171,7 +171,7 @@ def calculate_brti_momentum(valid_records):
     timed = []
     for value, record_time, _record in valid_records:
         if record_time is not None:
-             timed.append((record_time.timestamp(), float(value)))
+            timed.append((record_time.timestamp(), float(value)))
 
     timed.sort(key=lambda item: item[0])
     if not timed:
@@ -207,7 +207,7 @@ def show_brti_section():
         response_json = get_brti_data()
         upstream, records = unwrap_brti_response(response_json)
 
-         if not records:
+        if not records:
             st.warning(
                 "Kalshi returned a response, but no BRTI records were found "
                 "in data.payload. Expand the diagnostic details below."
@@ -241,7 +241,7 @@ def show_brti_section():
         st.success("Successfully connected to Kalshi's BRTI endpoint")
         st.metric("Latest official BRTI value", f"${latest_value:,.2f}")
 
- if latest_time is not None:
+        if latest_time is not None:
             st.caption(
                 "Latest BRTI reading: "
                 + latest_time.astimezone().strftime("%Y-%m-%d %I:%M:%S %p %Z")
@@ -316,8 +316,8 @@ def kalshi_market_result(ticker):
             response = requests.get(
                 url,
                 timeout=10,
-                headers={"User-Agent": "BTC15mResearchDashboard/1
-                           )
+                headers={"User-Agent": "BTC15mResearchDashboard/1.0"},
+            )
             if response.status_code == 404:
                 diagnostics.append("not found")
                 continue
@@ -405,7 +405,7 @@ def get_markets():
     response = requests.get(
         f"{KALSHI_API_ROOT}/markets",
         params={
-             "series_ticker": "KXBTC15M",
+            "series_ticker": "KXBTC15M",
             "status": "open",
             "limit": 100,
         },
@@ -435,7 +435,7 @@ def get_klines():
         raise ValueError("No Coinbase candle data returned.")
 
     frame = pd.DataFrame(
-    data,
+        data,
         columns=[
             "open_time",
             "low",
@@ -607,7 +607,7 @@ def analyze(frame, market, brti):
 def money(value):
     try:
         return f"${float(value):,.2f}"
-        except (TypeError, ValueError):
+    except (TypeError, ValueError):
         return "—"
 
 
@@ -687,7 +687,7 @@ column2.metric(
 )
 
 if analysis["target"] is not None:
-     st.metric(
+    st.metric(
         "Kalshi target / floor strike",
         money(analysis["target"]),
         delta=(
@@ -747,7 +747,7 @@ elif p_down >= threshold and down_confirmed:
     st.error(
         f"CONFIRMED DOWN BIAS: {analysis['down_confirmations']}/7 directional checks agree, "
         "including BRTI 1m and 5m. This is still an experimental signal."
-        )
+    )
 elif not analysis["brti_available"] or not analysis["brti_fresh"]:
     st.info(
         "WAIT: BRTI history is incomplete or stale. A strong signal is disabled "
@@ -798,7 +798,7 @@ if history_url and history_token and opening_window_active:
         "coinbase_spot": round(float(analysis["spot"]), 2),
         "kalshi_target": round(float(analysis["target"]), 2) if analysis["target"] is not None else "",
         "market_result": "",
-    "correct": "",
+        "correct": "",
         "settled_utc": "",
     }
     try:
@@ -869,7 +869,7 @@ if history_url and history_token:
                 losses = int((correct_values == "FALSE").sum())
                 evaluated = wins + losses
                 accuracy = (wins / evaluated * 100) if evaluated else 0.0
-                 else:
+            else:
                 wins = losses = evaluated = 0
                 accuracy = 0.0
             confirmed = directional[
@@ -947,9 +947,9 @@ st.caption(
 st.caption(
     "Read-only dashboard. Verify the exact Kalshi market rules and settlement "
     "benchmark before making any manual trading decision."
+)
 
-
-    -------------------------------------------------------------------
+# ---------------------------------------------------------------------
 # Automatic refresh
 # ---------------------------------------------------------------------
 try:
