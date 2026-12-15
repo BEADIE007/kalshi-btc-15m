@@ -955,7 +955,7 @@ st.caption(
 # ---------------------------------------------------------------------
 
 
-    st_autorefresh(interval=refresh * 1000, key="btc_refresh")
+st_autorefresh(interval=refresh * 1000, key="btc_refresh")
 except ImportError:
     st.caption(
         "Automatic refresh is unavailable. Install streamlit-autorefresh "
