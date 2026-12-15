@@ -7,7 +7,6 @@ import numpy as np
 import pandas as pd
 import requests
 import streamlit as st
-from streamlit_autorefresh import st_autorefresh
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519, padding, rsa
 
@@ -381,7 +380,6 @@ def load_history_and_sync():
 # User controls
 # ---------------------------------------------------------------------
 with st.sidebar:
-
     st.header("Settings")
     threshold = st.slider("Strong signal threshold", 50, 90, 70, 1)
     refresh = st.selectbox("Refresh interval", [15, 30, 60], index=0)
@@ -398,8 +396,10 @@ with st.sidebar:
         "BRTI momentum is calculated from Kalshi's CF Benchmarks values. "
         "Coinbase candles provide a separate spot-market confirmation."
     )
+
 from streamlit_autorefresh import st_autorefresh
 st_autorefresh(interval=refresh * 1000, key="btc_refresh")
+
 # ---------------------------------------------------------------------
 # Market and candle data
 # ---------------------------------------------------------------------
@@ -951,13 +951,3 @@ st.caption(
     "Read-only dashboard. Verify the exact Kalshi market rules and settlement "
     "benchmark before making any manual trading decision."
 )
-
-# ---------------------------------------------------------------------
-
-
-st_autorefresh(interval=refresh * 1000, key="btc_refresh")
-except ImportError:
-    st.caption(
-        "Automatic refresh is unavailable. Install streamlit-autorefresh "
-        "in requirements.txt to enable it."
-    )
