@@ -399,7 +399,6 @@ with st.sidebar:
         "Coinbase candles provide a separate spot-market confirmation."
     )
 from streamlit_autorefresh import st_autorefresh
-
 st_autorefresh(interval=refresh * 1000, key="btc_refresh")
 # ---------------------------------------------------------------------
 # Market and candle data
