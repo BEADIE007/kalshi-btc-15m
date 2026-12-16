@@ -397,6 +397,19 @@ with st.sidebar:
         "Coinbase candles provide a separate spot-market confirmation."
     )
 
+# Automatic refresh must run BEFORE market lookup. If the lookup finds no
+# open market, st.stop() below ends this run; placing refresh here ensures
+# the browser schedules another run and retries automatically.
+try:
+    from streamlit_autorefresh import st_autorefresh
+
+    st_autorefresh(interval=refresh * 1000, key="btc_refresh")
+except ImportError:
+    st.warning(
+        "Automatic refresh is unavailable. Install streamlit-autorefresh "
+        "in requirements.txt to enable it."
+    )
+
 # ---------------------------------------------------------------------
 # Market and candle data
 # ---------------------------------------------------------------------
@@ -980,17 +993,4 @@ st.caption(
     "Read-only dashboard. Verify the exact Kalshi market rules and settlement "
     "benchmark before making any manual trading decision."
 )
-
-# ---------------------------------------------------------------------
-# Automatic refresh
-# ---------------------------------------------------------------------
-try:
-    from streamlit_autorefresh import st_autorefresh
-
-    st_autorefresh(interval=refresh * 1000, key="btc_refresh")
-except ImportError:
-    st.caption(
-        "Automatic refresh is unavailable. Install streamlit-autorefresh "
-        "in requirements.txt to enable it."
-    )
 
