@@ -7,6 +7,9 @@ import numpy as np
 import pandas as pd
 import requests
 import streamlit as st
+
+# Opening calls are separately tracked at this minimum heuristic score.
+OPENING_TRACK_THRESHOLD_PCT = 55.0
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519, padding, rsa
 
@@ -813,12 +816,19 @@ opening_prediction_saved = False
 opening_prediction_duplicate = False
 opening_direction = "WAIT"
 opening_status = "OPENING_WAIT"
-if p_up >= threshold and up_confirmed:
-    opening_direction = "UP"
-    opening_status = "OPENING_CONFIRMED"
-elif p_down >= threshold and down_confirmed:
-    opening_direction = "DOWN"
-    opening_status = "OPENING_CONFIRMED"
+opening_confidence_pct = max(p_up, p_down)
+qualifies_55_pct = opening_confidence_pct >= OPENING_TRACK_THRESHOLD_PCT
+
+# Track the higher-scoring direction at the separate 55% research threshold.
+# The existing 70% + confirmation rule remains the stronger live-signal gate.
+if qualifies_55_pct:
+    opening_direction = "UP" if p_up >= p_down else "DOWN"
+    if opening_direction == "UP" and p_up >= threshold and up_confirmed:
+        opening_status = "OPENING_CONFIRMED"
+    elif opening_direction == "DOWN" and p_down >= threshold and down_confirmed:
+        opening_status = "OPENING_CONFIRMED"
+    else:
+        opening_status = "OPENING_TRACKED_55"
 
 if history_url and history_token and opening_window_active:
     prediction_row = {
@@ -831,6 +841,8 @@ if history_url and history_token and opening_window_active:
         "seconds_to_close": int(max(0, (close_time - datetime.now(timezone.utc)).total_seconds())),
         "predicted_direction": opening_direction,
         "signal_status": opening_status,
+        "opening_confidence_pct": round(opening_confidence_pct, 2),
+        "qualifies_55_pct": "TRUE" if qualifies_55_pct else "FALSE",
         "up_score_pct": round(p_up, 2),
         "down_score_pct": round(p_down, 2),
         "directional_score": round(float(analysis["score"]), 5),
@@ -860,10 +872,10 @@ elif not history_url or not history_token:
 
 if opening_window_active:
     st.markdown("#### Opening call")
-    if opening_direction == "UP" and opening_status == "CONFIRMED":
-        st.success(f"LOCKED OPENING PREDICTION: UP · {p_up:.1f}% heuristic score")
-    elif opening_direction == "DOWN" and opening_status == "CONFIRMED":
-        st.error(f"LOCKED OPENING PREDICTION: DOWN · {p_down:.1f}% heuristic score")
+    if opening_direction == "UP" and opening_status in ("OPENING_CONFIRMED", "OPENING_TRACKED_55"):
+        st.success(f"LOCKED OPENING PREDICTION: UP · {opening_confidence_pct:.1f}% heuristic score")
+    elif opening_direction == "DOWN" and opening_status in ("OPENING_CONFIRMED", "OPENING_TRACKED_55"):
+        st.error(f"LOCKED OPENING PREDICTION: DOWN · {opening_confidence_pct:.1f}% heuristic score")
     else:
         st.warning(
             f"OPENING CALL: NO BET / WAIT · UP {p_up:.1f}% · DOWN {p_down:.1f}%. "
@@ -917,6 +929,24 @@ if history_url and history_token:
             else:
                 wins = losses = evaluated = 0
                 accuracy = 0.0
+            # Separate accuracy for OPENING predictions at or above 55%.
+            opening_rows = history_df[
+                history_df["prediction_type"].astype(str).str.upper().eq("OPENING")
+                & history_df["qualifies_55_pct"].astype(str).str.upper().eq("TRUE")
+                & history_df["market_result"].astype(str).str.lower().isin(["yes", "no"])
+                & history_df["predicted_direction"].astype(str).str.upper().isin(["UP", "DOWN"])
+            ].copy() if {"prediction_type", "qualifies_55_pct", "market_result", "predicted_direction"}.issubset(history_df.columns) else pd.DataFrame()
+
+            if not opening_rows.empty:
+                opening_correct_values = opening_rows["correct"].astype(str).str.upper()
+                opening_wins = int((opening_correct_values == "TRUE").sum())
+                opening_losses = int((opening_correct_values == "FALSE").sum())
+                opening_evaluated = opening_wins + opening_losses
+                opening_accuracy = opening_wins / opening_evaluated * 100 if opening_evaluated else 0.0
+            else:
+                opening_wins = opening_losses = opening_evaluated = 0
+                opening_accuracy = 0.0
+
             confirmed = directional[
                 directional["signal_status"].astype(str).str.upper().isin(
                     ["CONFIRMED", "OPENING_CONFIRMED"]
@@ -938,8 +968,14 @@ if history_url and history_token:
             m2.metric("Confirmed accuracy", f"{caccuracy:.1f}%", f"{cwins}W / {closses}L")
             m3.metric("Markets recorded", f"{len(history_df)}")
             m4.metric("Pending settlement", f"{pending_count}")
+            st.metric(
+                "55%+ opening accuracy",
+                f"{opening_accuracy:.1f}%",
+                f"{opening_wins}W / {opening_losses}L · {opening_evaluated} settled",
+                help="Only settled OPENING predictions with a recorded confidence score of at least 55% are included. This is measured historical accuracy, not a guaranteed probability."
+            )
             st.caption(f"WAIT calls recorded: {waits}. WAIT calls are not counted as directional wins or losses.")
-            display_cols = [c for c in ["ticker", "prediction_type", "captured_utc", "seconds_after_open", "predicted_direction", "up_score_pct", "down_score_pct", "market_result", "correct"] if c in history_df.columns]
+            display_cols = [c for c in ["ticker", "prediction_type", "captured_utc", "seconds_after_open",  "predicted_direction", "opening_confidence_pct", "qualifies_55_pct", "up_score_pct", "down_score_pct", "market_result", "correct"] if c in history_df.columns]
             st.dataframe(history_df[display_cols].tail(25).iloc[::-1], use_container_width=True, hide_index=True)
             st.caption("Accuracy includes settled directional calls. Confirmed accuracy includes legacy CONFIRMED and new OPENING_CONFIRMED calls. WAIT calls are not counted as wins or losses. Results are descriptive, not proof of a trading edge.")
     except Exception as exc:
@@ -993,4 +1029,3 @@ st.caption(
     "Read-only dashboard. Verify the exact Kalshi market rules and settlement "
     "benchmark before making any manual trading decision."
 )
-
