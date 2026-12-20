@@ -7,9 +7,6 @@ import numpy as np
 import pandas as pd
 import requests
 import streamlit as st
-
-# Opening calls are separately tracked at this minimum heuristic score.
-OPENING_TRACK_THRESHOLD_PCT = 55.0
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ed25519, padding, rsa
 
@@ -388,7 +385,7 @@ with st.sidebar:
     refresh = st.selectbox("Refresh interval", [15, 30, 60], index=0)
     opening_window = st.selectbox(
         "Opening prediction capture window",
-        [60, 90, 120, 150, 180],
+        [30, 45, 60, 90],
         index=2,
         format_func=lambda value: f"{value} seconds after market opens",
         help="Only markets first observed within this window receive an opening prediction. Later snapshots are not mislabeled as opening calls.",
@@ -398,19 +395,6 @@ with st.sidebar:
     st.caption(
         "BRTI momentum is calculated from Kalshi's CF Benchmarks values. "
         "Coinbase candles provide a separate spot-market confirmation."
-    )
-
-# Automatic refresh must run BEFORE market lookup. If the lookup finds no
-# open market, st.stop() below ends this run; placing refresh here ensures
-# the browser schedules another run and retries automatically.
-try:
-    from streamlit_autorefresh import st_autorefresh
-
-    st_autorefresh(interval=refresh * 1000, key="btc_refresh")
-except ImportError:
-    st.warning(
-        "Automatic refresh is unavailable. Install streamlit-autorefresh "
-        "in requirements.txt to enable it."
     )
 
 # ---------------------------------------------------------------------
@@ -495,19 +479,6 @@ def analyze(frame, market, brti):
 
     ema9 = close.ewm(span=9, adjust=False).mean()
     ema21 = close.ewm(span=21, adjust=False).mean()
-
-    # MACD (12, 26, 9) using one-minute Coinbase closes.
-    ema12 = close.ewm(span=12, adjust=False).mean()
-    ema26 = close.ewm(span=26, adjust=False).mean()
-    macd_line = ema12 - ema26
-    macd_signal_line = macd_line.ewm(span=9, adjust=False).mean()
-    macd_histogram = macd_line - macd_signal_line
-
-    # Approximate VWAP over the most recent candles returned by Coinbase.
-    typical_price = (frame["high"] + frame["low"] + close) / 3
-    cumulative_volume = volume.cumsum()
-    vwap_series = (typical_price * volume).cumsum() / cumulative_volume.replace(0, np.nan)
-    vwap_now = float(vwap_series.iloc[-1]) if pd.notna(vwap_series.iloc[-1]) else float(close.iloc[-1])
 
     rsi_series = rsi(close)
     rsi_now = float(rsi_series.iloc[-1]) if pd.notna(rsi_series.iloc[-1]) else 50.0
@@ -616,11 +587,6 @@ def analyze(frame, market, brti):
         "ret5": ret5 * 100,
         "ema9": float(ema9.iloc[-1]),
         "ema21": float(ema21.iloc[-1]),
-        "macd": float(macd_line.iloc[-1]),
-        "macd_signal": float(macd_signal_line.iloc[-1]),
-        "macd_histogram": float(macd_histogram.iloc[-1]),
-        "vwap": vwap_now,
-        "vwap_distance_pct": ((spot / vwap_now) - 1) * 100 if vwap_now > 0 else 0.0,
         "vol_ratio": volume_ratio,
         "score": score,
         "p_up": p_up,
@@ -737,20 +703,6 @@ else:
     )
 
 st.divider()
-st.subheader("Technical indicators")
-indicator_cols = st.columns(4)
-indicator_cols[0].metric("RSI (14)", f"{analysis['rsi']:.1f}", "Overbought" if analysis["rsi"] >= 70 else "Oversold" if analysis["rsi"] <= 30 else "Neutral")
-indicator_cols[1].metric("MACD (12, 26, 9)", f"{analysis['macd']:.2f}", "Bullish" if analysis["macd_histogram"] > 0 else "Bearish" if analysis["macd_histogram"] < 0 else "Flat")
-indicator_cols[2].metric("MACD histogram", f"{analysis['macd_histogram']:.2f}")
-indicator_cols[3].metric("100-candle VWAP", money(analysis["vwap"]), f"{analysis['vwap_distance_pct']:+.3f}% vs VWAP")
-st.caption(
-    "RSI measures momentum; MACD compares moving averages; VWAP is an approximate "
-    "volume-weighted average over the latest Coinbase candles returned. These new "
-    "indicators are displayed for analysis only and do not change the existing "
-    "directional score or confirmation rules."
-)
-
-st.divider()
 st.subheader("15-minute opening prediction")
 
 opening_col1, opening_col2 = st.columns(2)
@@ -816,19 +768,12 @@ opening_prediction_saved = False
 opening_prediction_duplicate = False
 opening_direction = "WAIT"
 opening_status = "OPENING_WAIT"
-opening_confidence_pct = max(p_up, p_down)
-qualifies_55_pct = opening_confidence_pct >= OPENING_TRACK_THRESHOLD_PCT
-
-# Track the higher-scoring direction at the separate 55% research threshold.
-# The existing 70% + confirmation rule remains the stronger live-signal gate.
-if qualifies_55_pct:
-    opening_direction = "UP" if p_up >= p_down else "DOWN"
-    if opening_direction == "UP" and p_up >= threshold and up_confirmed:
-        opening_status = "OPENING_CONFIRMED"
-    elif opening_direction == "DOWN" and p_down >= threshold and down_confirmed:
-        opening_status = "OPENING_CONFIRMED"
-    else:
-        opening_status = "OPENING_TRACKED_55"
+if p_up >= threshold and up_confirmed:
+    opening_direction = "UP"
+    opening_status = "OPENING_CONFIRMED"
+elif p_down >= threshold and down_confirmed:
+    opening_direction = "DOWN"
+    opening_status = "OPENING_CONFIRMED"
 
 if history_url and history_token and opening_window_active:
     prediction_row = {
@@ -841,8 +786,6 @@ if history_url and history_token and opening_window_active:
         "seconds_to_close": int(max(0, (close_time - datetime.now(timezone.utc)).total_seconds())),
         "predicted_direction": opening_direction,
         "signal_status": opening_status,
-        "opening_confidence_pct": round(opening_confidence_pct, 2),
-        "qualifies_55_pct": "TRUE" if qualifies_55_pct else "FALSE",
         "up_score_pct": round(p_up, 2),
         "down_score_pct": round(p_down, 2),
         "directional_score": round(float(analysis["score"]), 5),
@@ -872,10 +815,10 @@ elif not history_url or not history_token:
 
 if opening_window_active:
     st.markdown("#### Opening call")
-    if opening_direction == "UP" and opening_status in ("OPENING_CONFIRMED", "OPENING_TRACKED_55"):
-        st.success(f"LOCKED OPENING PREDICTION: UP · {opening_confidence_pct:.1f}% heuristic score")
-    elif opening_direction == "DOWN" and opening_status in ("OPENING_CONFIRMED", "OPENING_TRACKED_55"):
-        st.error(f"LOCKED OPENING PREDICTION: DOWN · {opening_confidence_pct:.1f}% heuristic score")
+    if opening_direction == "UP" and opening_status == "CONFIRMED":
+        st.success(f"LOCKED OPENING PREDICTION: UP · {p_up:.1f}% heuristic score")
+    elif opening_direction == "DOWN" and opening_status == "CONFIRMED":
+        st.error(f"LOCKED OPENING PREDICTION: DOWN · {p_down:.1f}% heuristic score")
     else:
         st.warning(
             f"OPENING CALL: NO BET / WAIT · UP {p_up:.1f}% · DOWN {p_down:.1f}%. "
@@ -929,24 +872,6 @@ if history_url and history_token:
             else:
                 wins = losses = evaluated = 0
                 accuracy = 0.0
-            # Separate accuracy for OPENING predictions at or above 55%.
-            opening_rows = history_df[
-                history_df["prediction_type"].astype(str).str.upper().eq("OPENING")
-                & history_df["qualifies_55_pct"].astype(str).str.upper().eq("TRUE")
-                & history_df["market_result"].astype(str).str.lower().isin(["yes", "no"])
-                & history_df["predicted_direction"].astype(str).str.upper().isin(["UP", "DOWN"])
-            ].copy() if {"prediction_type", "qualifies_55_pct", "market_result", "predicted_direction"}.issubset(history_df.columns) else pd.DataFrame()
-
-            if not opening_rows.empty:
-                opening_correct_values = opening_rows["correct"].astype(str).str.upper()
-                opening_wins = int((opening_correct_values == "TRUE").sum())
-                opening_losses = int((opening_correct_values == "FALSE").sum())
-                opening_evaluated = opening_wins + opening_losses
-                opening_accuracy = opening_wins / opening_evaluated * 100 if opening_evaluated else 0.0
-            else:
-                opening_wins = opening_losses = opening_evaluated = 0
-                opening_accuracy = 0.0
-
             confirmed = directional[
                 directional["signal_status"].astype(str).str.upper().isin(
                     ["CONFIRMED", "OPENING_CONFIRMED"]
@@ -968,16 +893,114 @@ if history_url and history_token:
             m2.metric("Confirmed accuracy", f"{caccuracy:.1f}%", f"{cwins}W / {closses}L")
             m3.metric("Markets recorded", f"{len(history_df)}")
             m4.metric("Pending settlement", f"{pending_count}")
-            st.metric(
-                "55%+ opening accuracy",
-                f"{opening_accuracy:.1f}%",
-                f"{opening_wins}W / {opening_losses}L · {opening_evaluated} settled",
-                help="Only settled OPENING predictions with a recorded confidence score of at least 55% are included. This is measured historical accuracy, not a guaranteed probability."
-            )
             st.caption(f"WAIT calls recorded: {waits}. WAIT calls are not counted as directional wins or losses.")
-            display_cols = [c for c in ["ticker", "prediction_type", "captured_utc", "seconds_after_open",  "predicted_direction", "opening_confidence_pct", "qualifies_55_pct", "up_score_pct", "down_score_pct", "market_result", "correct"] if c in history_df.columns]
+            display_cols = [c for c in ["ticker", "prediction_type", "captured_utc", "seconds_after_open", "predicted_direction", "up_score_pct", "down_score_pct", "market_result", "correct"] if c in history_df.columns]
             st.dataframe(history_df[display_cols].tail(25).iloc[::-1], use_container_width=True, hide_index=True)
             st.caption("Accuracy includes settled directional calls. Confirmed accuracy includes legacy CONFIRMED and new OPENING_CONFIRMED calls. WAIT calls are not counted as wins or losses. Results are descriptive, not proof of a trading edge.")
+
+            # -----------------------------------------------------------------
+            # Historical backtest of locked opening predictions
+            # -----------------------------------------------------------------
+            st.divider()
+            st.subheader("Historical backtest · locked opening predictions")
+            st.caption(
+                "This evaluates the predictions actually saved at market open against "
+                "their eventual Kalshi settlements. It does not recreate old indicator "
+                "values or rerun the model on historical candles; that requires a separate "
+                "timestamped market-data archive. WAIT calls are excluded from directional accuracy."
+            )
+
+            bt = history_df.copy()
+            bt["predicted_direction"] = bt.get("predicted_direction", "").astype(str).str.upper()
+            bt["correct_norm"] = bt.get("correct", "").astype(str).str.upper()
+            bt["market_result_norm"] = bt.get("market_result", "").astype(str).str.lower()
+            bt["captured_sort"] = pd.to_datetime(bt.get("captured_utc", pd.Series(dtype=str)), errors="coerce", utc=True)
+            bt["up_score_num"] = pd.to_numeric(bt.get("up_score_pct", pd.Series(dtype=float)), errors="coerce")
+            bt["down_score_num"] = pd.to_numeric(bt.get("down_score_pct", pd.Series(dtype=float)), errors="coerce")
+            bt = bt[
+                bt["predicted_direction"].isin(["UP", "DOWN"])
+                & bt["market_result_norm"].isin(["yes", "no"])
+                & bt["correct_norm"].isin(["TRUE", "FALSE"])
+            ].copy()
+
+            if bt.empty:
+                st.info("The backtest will populate after directional opening predictions have settled.")
+            else:
+                bt["won"] = (bt["correct_norm"] == "TRUE").astype(int)
+                bt["model_confidence_pct"] = np.where(
+                    bt["predicted_direction"] == "UP", bt["up_score_num"], bt["down_score_num"]
+                )
+                bt = bt.dropna(subset=["model_confidence_pct", "captured_sort"]).sort_values("captured_sort")
+
+                if bt.empty:
+                    st.warning("Settled predictions were found, but their confidence scores or timestamps are missing.")
+                else:
+                    total = len(bt)
+                    total_wins = int(bt["won"].sum())
+                    total_losses = total - total_wins
+                    total_accuracy = 100 * total_wins / total
+                    brier = float(np.mean((bt["model_confidence_pct"] / 100 - bt["won"]) ** 2))
+
+                    b1, b2, b3, b4 = st.columns(4)
+                    b1.metric("Settled directional calls", f"{total}")
+                    b2.metric("Historical accuracy", f"{total_accuracy:.1f}%", f"{total_wins}W / {total_losses}L")
+                    b3.metric("Mean confidence", f"{bt['model_confidence_pct'].mean():.1f}%")
+                    b4.metric("Brier score", f"{brier:.3f}", help="Lower is better; 0 is perfect. This score evaluates the stored heuristic confidence as a probability and should be interpreted cautiously.")
+
+                    st.markdown("**Accuracy by confidence band**")
+                    bins = [0, 55, 60, 65, 70, 75, 80, 85, 90, 100.0001]
+                    labels = ["Below 55%", "55–59%", "60–64%", "65–69%", "70–74%", "75–79%", "80–84%", "85–89%", "90–100%"]
+                    bt["confidence_band"] = pd.cut(
+                        bt["model_confidence_pct"].clip(lower=0, upper=100),
+                        bins=bins, labels=labels, right=False, include_lowest=True
+                    )
+                    band_rows = []
+                    for band in labels:
+                        group = bt[bt["confidence_band"].astype(str) == band]
+                        if len(group):
+                            band_rows.append({
+                                "Confidence band": band,
+                                "Settled calls": len(group),
+                                "Wins": int(group["won"].sum()),
+                                "Losses": int(len(group) - group["won"].sum()),
+                                "Accuracy": f"{group['won'].mean() * 100:.1f}%",
+                                "Average score": f"{group['model_confidence_pct'].mean():.1f}%",
+                            })
+                    if band_rows:
+                        st.dataframe(pd.DataFrame(band_rows), use_container_width=True, hide_index=True)
+                    else:
+                        st.info("No confidence bands have enough recorded observations to display yet.")
+
+                    st.markdown("**UP versus DOWN performance**")
+                    direction_rows = []
+                    for direction in ["UP", "DOWN"]:
+                        group = bt[bt["predicted_direction"] == direction]
+                        if len(group):
+                            direction_rows.append({
+                                "Direction": direction,
+                                "Settled calls": len(group),
+                                "Wins": int(group["won"].sum()),
+                                "Losses": int(len(group) - group["won"].sum()),
+                                "Accuracy": f"{group['won'].mean() * 100:.1f}%",
+                            })
+                    st.dataframe(pd.DataFrame(direction_rows), use_container_width=True, hide_index=True)
+
+                    st.markdown("**Chronological holdout check**")
+                    if total >= 10:
+                        split_at = max(1, min(total - 1, int(total * 0.70)))
+                        earlier = bt.iloc[:split_at]
+                        holdout = bt.iloc[split_at:]
+                        st.write(
+                            f"Earlier sample: {len(earlier)} calls · {earlier['won'].mean() * 100:.1f}% accuracy. "
+                            f"Most recent holdout: {len(holdout)} calls · {holdout['won'].mean() * 100:.1f}% accuracy."
+                        )
+                        st.caption("The split is chronological (oldest 70% versus newest 30%), not randomized. Treat the holdout as preliminary until it contains substantially more observations.")
+                    else:
+                        st.info(f"Only {total} settled directional calls are available. At least 10 are needed to show a preliminary chronological holdout split.")
+
+                    if total < 30:
+                        st.warning("Small sample: do not tune the model or infer a durable edge from this result yet. Aim for at least 30 settled directional predictions, preferably 100+ across different market conditions.")
+                    st.caption("This is an audit of recorded opening calls, not a profitable-strategy simulation. It does not include Kalshi entry prices, spread, fees, slippage, or the opportunity cost of WAIT calls.")
     except Exception as exc:
         st.error(f"Historical tracking is connected but returned an error: {exc}")
 else:
@@ -1029,3 +1052,16 @@ st.caption(
     "Read-only dashboard. Verify the exact Kalshi market rules and settlement "
     "benchmark before making any manual trading decision."
 )
+
+# ---------------------------------------------------------------------
+# Automatic refresh
+# ---------------------------------------------------------------------
+try:
+    from streamlit_autorefresh import st_autorefresh
+
+    st_autorefresh(interval=refresh * 1000, key="btc_refresh")
+except ImportError:
+    st.caption(
+        "Automatic refresh is unavailable. Install streamlit-autorefresh "
+        "in requirements.txt to enable it."
+    )
