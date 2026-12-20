@@ -1,4 +1,5 @@
 import base64
+import itertools
 import math
 import time
 from datetime import datetime, timezone
@@ -1114,6 +1115,11 @@ def replay_coinbase_only(history: pd.DataFrame) -> pd.DataFrame:
             "raw_direction": "UP" if p_up >= p_down else "DOWN",
             "actual_direction": outcome,
             "score": score,
+            "momentum_1m_signal": momentum_1m,
+            "momentum_5m_signal": momentum_5m,
+            "ema_signal": ema_signal,
+            "rsi_signal": rsi_signal,
+            "volume_signal": volume_signal,
         })
     return pd.DataFrame(output)
 
@@ -1155,6 +1161,59 @@ with st.expander("Run a historical replay", expanded=False):
                     st.write(f"Earlier 70%: {earlier['won'].mean() * 100:.1f}% ({len(earlier)} calls) · Latest 30% holdout: {holdout['won'].mean() * 100:.1f}% ({len(holdout)} calls)")
                 else:
                     st.info("At least 10 qualifying calls are needed for a preliminary holdout comparison.")
+                st.markdown("**Automatic indicator-weight optimization**")
+                st.caption(
+                    "Tests 1,001 non-negative weight combinations (in 10% increments) for the five Coinbase indicators. "
+                    "Weights are selected using only the oldest 70% of replay windows, then evaluated on the newest 30%. "
+                    "This reduces, but does not eliminate, overfitting."
+                )
+                optimization_data = replay_df[replay_df["actual_direction"].isin(["UP", "DOWN"])].copy()
+                if len(optimization_data) >= 30:
+                    split_at_opt = max(1, min(len(optimization_data) - 1, int(len(optimization_data) * 0.70)))
+                    train_opt = optimization_data.iloc[:split_at_opt]
+                    test_opt = optimization_data.iloc[split_at_opt:]
+                    feature_cols = ["momentum_1m_signal", "momentum_5m_signal", "ema_signal", "rsi_signal", "volume_signal"]
+                    train_x = train_opt[feature_cols].to_numpy(dtype=float)
+                    train_y = (train_opt["actual_direction"].to_numpy() == "UP").astype(float)
+                    test_x = test_opt[feature_cols].to_numpy(dtype=float)
+                    test_y = (test_opt["actual_direction"].to_numpy() == "UP").astype(float)
+                    best_brier = float("inf")
+                    best_weights = None
+                    for parts in itertools.product(range(11), repeat=4):
+                        used = sum(parts)
+                        if used > 10:
+                            continue
+                        weights_int = (*parts, 10 - used)
+                        weights = np.asarray(weights_int, dtype=float) / 10.0
+                        train_scores = train_x @ weights
+                        train_probs = 0.5 + 0.49 * (2.0 / (1.0 + np.exp(-np.clip(train_scores * 2.4, -40, 40))) - 1.0)
+                        brier = float(np.mean((train_probs - train_y) ** 2))
+                        if brier < best_brier:
+                            best_brier = brier
+                            best_weights = weights
+                    base_weights = np.asarray([0.25, 0.30, 0.20, 0.15, 0.10])
+                    def evaluate_weights(data_x, data_y, weights):
+                        scores = data_x @ weights
+                        probs = 0.5 + 0.49 * (2.0 / (1.0 + np.exp(-np.clip(scores * 2.4, -40, 40))) - 1.0)
+                        calls = np.where(probs >= 0.5, 1.0, 0.0)
+                        return float(np.mean((probs - data_y) ** 2)), float(np.mean(calls == data_y) * 100), probs
+                    base_holdout_brier, base_holdout_acc, _ = evaluate_weights(test_x, test_y, base_weights)
+                    tuned_holdout_brier, tuned_holdout_acc, tuned_probs = evaluate_weights(test_x, test_y, best_weights)
+                    st.write("**Optimized weights**")
+                    weight_rows = [{"Indicator": name, "Optimized weight": f"{weight * 100:.0f}%", "Current weight": f"{base * 100:.0f}%"} for name, weight, base in zip(["1-minute momentum", "5-minute momentum", "EMA 9/21", "RSI 14", "Volume confirmation"], best_weights, base_weights)]
+                    st.dataframe(pd.DataFrame(weight_rows), use_container_width=True, hide_index=True)
+                    o1, o2, o3, o4 = st.columns(4)
+                    o1.metric("Training Brier", f"{best_brier:.4f}")
+                    o2.metric("Current holdout Brier", f"{base_holdout_brier:.4f}")
+                    o3.metric("Optimized holdout Brier", f"{tuned_holdout_brier:.4f}", f"{base_holdout_brier - tuned_holdout_brier:+.4f} vs current")
+                    o4.metric("Optimized holdout accuracy", f"{tuned_holdout_acc:.1f}%", f"{tuned_holdout_acc - base_holdout_acc:+.1f} pts vs current")
+                    if tuned_holdout_brier < base_holdout_brier:
+                        st.success("The optimized weights performed better on this newest holdout sample by Brier score. Keep treating this as experimental until it repeats on additional unseen periods.")
+                    else:
+                        st.warning("The optimized weights did not beat the current weights on the newest holdout sample. Do not replace the live model weights based on this run.")
+                    st.caption(f"Chronological split: {len(train_opt)} training windows / {len(test_opt)} holdout windows. Optimized weights are research output only; the live predictor has not been changed.")
+                else:
+                    st.info(f"Only {len(optimization_data)} non-flat replay windows are available. At least 30 are required before testing weights; 100+ is preferable.")
                 st.markdown("**Confidence-band results**")
                 replay_df["confidence_band"] = pd.cut(replay_df["confidence_pct"], bins=[50, 55, 60, 65, 70, 75, 80, 90.0001, 100], right=False, labels=["50–54%", "55–59%", "60–64%", "65–69%", "70–74%", "75–79%", "80–89%", "90%+"])
                 band_rows = []
@@ -1230,4 +1289,3 @@ except ImportError:
         "Automatic refresh is unavailable. Install streamlit-autorefresh "
         "in requirements.txt to enable it."
     )
-
