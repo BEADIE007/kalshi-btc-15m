@@ -1007,6 +1007,171 @@ else:
     st.info("Connect the Google Sheet logger to start saving predictions and tracking settlements.")
 
 st.divider()
+st.subheader("Historical candle-replay backtest")
+st.caption(
+    "Replays the Coinbase-only portion of the live scoring formula at each "
+    "15-minute UTC boundary. Only fully closed candles before the boundary "
+    "are used for the signal; the next 15-minute close is used as the outcome."
+)
+
+@st.cache_data(ttl=3600, show_spinner=False)
+def fetch_coinbase_history(days: int) -> pd.DataFrame:
+    """Fetch paginated one-minute Coinbase candles for a bounded history window."""
+    end_ts = int(time.time()) // 60 * 60
+    start_ts = end_ts - int(days) * 24 * 60 * 60
+    chunk_minutes = 280  # Coinbase returns at most 300 candles per request.
+    records = []
+    cursor = start_ts
+    while cursor < end_ts:
+        chunk_end = min(end_ts, cursor + chunk_minutes * 60)
+        params = {
+            "granularity": 60,
+            "start": datetime.fromtimestamp(cursor, timezone.utc).isoformat(),
+            "end": datetime.fromtimestamp(chunk_end, timezone.utc).isoformat(),
+        }
+        response = requests.get(
+            COINBASE_CANDLES_URL,
+            params=params,
+            headers={"Accept": "application/json", "User-Agent": "BTC15mResearchDashboard/1.0"},
+            timeout=20,
+        )
+        response.raise_for_status()
+        batch = response.json()
+        if isinstance(batch, list):
+            records.extend(batch)
+        cursor = chunk_end
+        time.sleep(0.12)
+
+    if not records:
+        raise ValueError("Coinbase returned no historical candles for this period.")
+    hist = pd.DataFrame(records, columns=["open_time", "low", "high", "open", "close", "volume"])
+    for col in ["open_time", "low", "high", "open", "close", "volume"]:
+        hist[col] = pd.to_numeric(hist[col], errors="coerce")
+    hist = hist.dropna(subset=["open_time", "close", "volume"])
+    hist = hist.drop_duplicates(subset=["open_time"]).sort_values("open_time").reset_index(drop=True)
+    return hist
+
+
+def replay_coinbase_only(history: pd.DataFrame) -> pd.DataFrame:
+    """Replay the live Coinbase-only fallback score without future-data leakage."""
+    if history.empty:
+        return pd.DataFrame()
+    ts = history["open_time"].to_numpy(dtype=np.int64)
+    close_all = history["close"].to_numpy(dtype=float)
+    first_boundary = ((int(ts[0]) // 900) + 1) * 900
+    last_boundary = (int(ts[-1]) // 900) * 900
+    output = []
+
+    for boundary in range(first_boundary, last_boundary, 900):
+        # Signal uses only fully completed candles strictly before the boundary.
+        feature_end = int(np.searchsorted(ts, boundary, side="left"))
+        # Outcome is the close of the final one-minute candle in the next 15m block.
+        outcome_idx = int(np.searchsorted(ts, boundary + 14 * 60, side="left"))
+        if feature_end < 30 or outcome_idx >= len(ts):
+            continue
+        if int(ts[outcome_idx]) != boundary + 14 * 60:
+            continue
+        frame = history.iloc[:feature_end]
+        close = frame["close"].astype(float)
+        volume = frame["volume"].astype(float)
+        if len(close) < 30 or close.iloc[-6] <= 0 or close.iloc[-2] <= 0:
+            continue
+
+        ema9 = close.ewm(span=9, adjust=False).mean()
+        ema21 = close.ewm(span=21, adjust=False).mean()
+        rsi_series = rsi(close)
+        rsi_now = float(rsi_series.iloc[-1]) if pd.notna(rsi_series.iloc[-1]) else 50.0
+        ret1 = float(close.iloc[-1] / close.iloc[-2] - 1)
+        ret5 = float(close.iloc[-1] / close.iloc[-6] - 1)
+        ema_gap = float(ema9.iloc[-1] / ema21.iloc[-1] - 1)
+        volume_now = float(volume.iloc[-1])
+        volume_baseline = float(volume.iloc[-21:-1].median()) if len(volume) >= 22 else volume_now
+        volume_ratio = volume_now / volume_baseline if volume_baseline > 0 else 1.0
+
+        momentum_1m = max(-1.0, min(1.0, ret1 * 10000 / 8))
+        momentum_5m = max(-1.0, min(1.0, ret5 * 10000 / 18))
+        ema_signal = max(-1.0, min(1.0, ema_gap * 10000 / 12))
+        rsi_signal = max(-1.0, min(1.0, (rsi_now - 50) / 20))
+        volume_signal = (1 if ret1 > 0 else -1 if ret1 < 0 else 0) * max(0, min(1, (volume_ratio - 0.8) / 1.5))
+        # This is the exact Coinbase-only fallback weighting in analyze().
+        score = 0.25 * momentum_1m + 0.30 * momentum_5m + 0.20 * ema_signal + 0.15 * rsi_signal + 0.10 * volume_signal
+        p_up = 0.5 + 0.49 * (2 * logistic(score * 2.4) - 1)
+        p_down = 1.0 - p_up
+        entry = float(close.iloc[-1])
+        exit_price = float(close_all[outcome_idx])
+        if exit_price == entry:
+            outcome = "FLAT"
+        else:
+            outcome = "UP" if exit_price > entry else "DOWN"
+        output.append({
+            "market_open_utc": datetime.fromtimestamp(boundary, timezone.utc).isoformat(),
+            "entry_price": entry,
+            "exit_price_15m": exit_price,
+            "return_pct": (exit_price / entry - 1) * 100,
+            "predicted_up_pct": p_up * 100,
+            "predicted_down_pct": p_down * 100,
+            "confidence_pct": max(p_up, p_down) * 100,
+            "raw_direction": "UP" if p_up >= p_down else "DOWN",
+            "actual_direction": outcome,
+            "score": score,
+        })
+    return pd.DataFrame(output)
+
+
+with st.expander("Run a historical replay", expanded=False):
+    replay_days = st.selectbox("Historical period", [1, 3, 7], index=1, format_func=lambda d: f"Last {d} day{'s' if d > 1 else ''}", key="replay_days")
+    replay_threshold = st.slider("Minimum directional confidence", 50, 90, 55, 1, key="replay_threshold")
+    st.caption("This replay is a Coinbase spot-price proxy, not an exact Kalshi settlement replay. Historical BRTI benchmark snapshots and historical Kalshi strike/quotes are not available in this replay, so live BRTI confirmation gates and trading costs are not simulated.")
+    if st.button("Run candle-replay backtest", type="primary", key="run_candle_replay"):
+        try:
+            with st.spinner(f"Downloading and replaying {replay_days} days of one-minute BTC candles..."):
+                replay_history = fetch_coinbase_history(int(replay_days))
+                replay_df = replay_coinbase_only(replay_history)
+            if replay_df.empty:
+                st.warning("Not enough continuous historical candles to create replay samples.")
+            else:
+                replay_df["won"] = replay_df["raw_direction"] == replay_df["actual_direction"]
+                replay_df["is_flat"] = replay_df["actual_direction"] == "FLAT"
+                eligible = replay_df[(replay_df["confidence_pct"] >= replay_threshold) & (~replay_df["is_flat"])].copy()
+                total = len(eligible)
+                wins = int(eligible["won"].sum()) if total else 0
+                losses = total - wins
+                accuracy = wins / total * 100 if total else 0.0
+                coverage = total / max(1, len(replay_df[~replay_df["is_flat"]])) * 100
+                m1, m2, m3, m4 = st.columns(4)
+                m1.metric("Replay windows", f"{len(replay_df):,}")
+                m2.metric("Qualified calls", f"{total:,}")
+                m3.metric("Win rate", f"{accuracy:.1f}%", f"{wins}W / {losses}L")
+                m4.metric("Signal coverage", f"{coverage:.1f}%")
+                scored = replay_df[~replay_df["is_flat"]].copy()
+                if not scored.empty:
+                    actual_up = (scored["actual_direction"] == "UP").astype(float)
+                    brier_replay = float(np.mean((scored["predicted_up_pct"] / 100 - actual_up) ** 2))
+                    st.metric("Coinbase-proxy Brier score", f"{brier_replay:.4f}", help="Lower is better; 0 is perfect. Evaluates the raw UP score as a probability proxy, not a calibrated probability.")
+                st.markdown("**Chronological train / holdout comparison**")
+                if total >= 10:
+                    split_at = max(1, min(total - 1, int(total * 0.70)))
+                    earlier, holdout = eligible.iloc[:split_at], eligible.iloc[split_at:]
+                    st.write(f"Earlier 70%: {earlier['won'].mean() * 100:.1f}% ({len(earlier)} calls) · Latest 30% holdout: {holdout['won'].mean() * 100:.1f}% ({len(holdout)} calls)")
+                else:
+                    st.info("At least 10 qualifying calls are needed for a preliminary holdout comparison.")
+                st.markdown("**Confidence-band results**")
+                replay_df["confidence_band"] = pd.cut(replay_df["confidence_pct"], bins=[50, 55, 60, 65, 70, 75, 80, 90.0001, 100], right=False, labels=["50–54%", "55–59%", "60–64%", "65–69%", "70–74%", "75–79%", "80–89%", "90%+"])
+                band_rows = []
+                for band, group in replay_df[~replay_df["is_flat"]].groupby("confidence_band", observed=False):
+                    if len(group):
+                        band_rows.append({"Confidence": str(band), "Calls": len(group), "Wins": int(group["won"].sum()), "Win rate": f"{group['won'].mean() * 100:.1f}%"})
+                if band_rows:
+                    st.dataframe(pd.DataFrame(band_rows), use_container_width=True, hide_index=True)
+                st.markdown("**Most recent replay windows**")
+                st.dataframe(replay_df.tail(30).iloc[::-1], use_container_width=True, hide_index=True)
+                if total < 30:
+                    st.warning("Small sample: treat these results as exploratory. A longer sample across varied market conditions is needed before drawing conclusions.")
+                st.download_button("Download replay results (CSV)", replay_df.to_csv(index=False).encode("utf-8"), file_name="btc_15m_candle_replay.csv", mime="text/csv")
+        except Exception as exc:
+            st.error(f"Candle-replay backtest failed: {exc}")
+
+st.divider()
 st.subheader("Technical readings")
 
 indicator_rows = [
@@ -1065,3 +1230,4 @@ except ImportError:
         "Automatic refresh is unavailable. Install streamlit-autorefresh "
         "in requirements.txt to enable it."
     )
+
