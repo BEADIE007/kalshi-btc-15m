@@ -15,7 +15,7 @@ from cryptography.hazmat.primitives.asymmetric import ed25519, padding, rsa
 # App configuration
 # ---------------------------------------------------------------------
 st.set_page_config(
-    page_title="BTC 15m Kalshi Live Forecast",
+    page_title="BTC 15m Kalshi Multi-Source Forecast",
     page_icon="₿",
     layout="centered",
 )
@@ -45,9 +45,9 @@ st.markdown(
     unsafe_allow_html=True,
 )
 
-st.title("₿ Bitcoin · Kalshi 15-minute live forecast")
+st.title("₿ Bitcoin · Kalshi 15-minute multi-source forecast")
 st.caption(
-    "Experimental first-minute directional forecast • Manual trading only • No orders are submitted"
+    "Multi-source first-minute forecast • Experimental research output • Manual trading only"
 )
 
 # ---------------------------------------------------------------------
@@ -483,6 +483,125 @@ def get_coinbase_live_spot():
     return price
 
 
+@st.cache_data(ttl=5, show_spinner=False)
+def get_binance_context():
+    """Public Binance spot/futures context. Every endpoint is optional and fails independently."""
+    result = {"spot": None, "ret1": None, "ret5": None, "funding": None,
+              "open_interest": None, "taker_ratio": None, "long_short_ratio": None,
+              "errors": []}
+    headers = {"User-Agent": "BTC15mResearchDashboard/2.0"}
+    try:
+        r = requests.get("https://api.binance.com/api/v3/klines",
+                         params={"symbol": "BTCUSDT", "interval": "1m", "limit": 8},
+                         headers=headers, timeout=7)
+        r.raise_for_status()
+        rows = r.json()
+        if len(rows) >= 6:
+            # Binance kline: open time, open, high, low, close, volume, close time, ...
+            # Use only fully closed candles to avoid partial-minute look-ahead noise.
+            now_ms = int(time.time() * 1000)
+            closed = [x for x in rows if int(x[6]) < now_ms]
+            if len(closed) >= 6:
+                closes = [float(x[4]) for x in closed]
+                result["ret1"] = (closes[-1] / closes[-2] - 1) * 100
+                result["ret5"] = (closes[-1] / closes[-6] - 1) * 100
+        r = requests.get("https://api.binance.com/api/v3/ticker/price",
+                         params={"symbol": "BTCUSDT"}, headers=headers, timeout=7)
+        r.raise_for_status()
+        result["spot"] = float(r.json()["price"])
+    except Exception as exc:
+        result["errors"].append(f"Binance spot: {exc}")
+
+    # Derivatives context: informational, not treated as a direct UP/DOWN signal.
+    futures_base = "https://fapi.binance.com/fapi/v1"
+    try:
+        r = requests.get(f"{futures_base}/premiumIndex", params={"symbol": "BTCUSDT"}, headers=headers, timeout=7)
+        r.raise_for_status()
+        result["funding"] = float(r.json().get("lastFundingRate"))
+    except Exception as exc:
+        result["errors"].append(f"Binance funding: {exc}")
+    try:
+        r = requests.get(f"{futures_base}/openInterest", params={"symbol": "BTCUSDT"}, headers=headers, timeout=7)
+        r.raise_for_status()
+        result["open_interest"] = float(r.json().get("openInterest"))
+    except Exception as exc:
+        result["errors"].append(f"Binance open interest: {exc}")
+    try:
+        r = requests.get("https://fapi.binance.com/futures/data/takerlongshortRatio",
+                         params={"symbol": "BTCUSDT", "period": "5m", "limit": 2},
+                         headers=headers, timeout=7)
+        r.raise_for_status()
+        data = r.json()
+        if data:
+            result["taker_ratio"] = float(data[-1].get("buySellRatio"))
+    except Exception as exc:
+        result["errors"].append(f"Binance taker flow: {exc}")
+    try:
+        r = requests.get("https://fapi.binance.com/futures/data/globalLongShortAccountRatio",
+                         params={"symbol": "BTCUSDT", "period": "5m", "limit": 2},
+                         headers=headers, timeout=7)
+        r.raise_for_status()
+        data = r.json()
+        if data:
+            result["long_short_ratio"] = float(data[-1].get("longShortRatio"))
+    except Exception as exc:
+        result["errors"].append(f"Binance long/short ratio: {exc}")
+    return result
+
+
+@st.cache_data(ttl=5, show_spinner=False)
+def get_kraken_spot():
+    """Independent exchange spot-price cross-check."""
+    response = requests.get(
+        "https://api.kraken.com/0/public/Ticker",
+        params={"pair": "XBTUSD"},
+        headers={"User-Agent": "BTC15mResearchDashboard/2.0"}, timeout=7)
+    response.raise_for_status()
+    payload = response.json()
+    if payload.get("error"):
+        raise ValueError(str(payload["error"]))
+    ticker = next(iter(payload.get("result", {}).values()))
+    return float(ticker["c"][0])
+
+
+def build_live_consensus(analysis, binance, kraken_spot):
+    """Create a transparent, bounded cross-source directional score (not a probability)."""
+    components = []
+    # Official reference-index movement is the highest-priority live source.
+    if analysis.get("brti_fresh"):
+        b1, b5 = analysis.get("brti_1m"), analysis.get("brti_5m")
+        if b1 is not None:
+            components.append(("BRTI 1m", np.sign(b1), 0.24))
+        if b5 is not None:
+            components.append(("BRTI 5m", np.sign(b5), 0.20))
+    if analysis.get("ret1") is not None:
+        components.append(("Coinbase 1m", np.sign(analysis["ret1"]), 0.14))
+    if analysis.get("ret5") is not None:
+        components.append(("Coinbase 5m", np.sign(analysis["ret5"]), 0.14))
+    if binance.get("ret1") is not None:
+        components.append(("Binance 1m", np.sign(binance["ret1"]), 0.10))
+    if binance.get("ret5") is not None:
+        components.append(("Binance 5m", np.sign(binance["ret5"]), 0.10))
+    # Kraken contributes a price-level cross-check, not an independent return.
+    if kraken_spot and binance.get("spot"):
+        cross = (float(kraken_spot) / float(binance["spot"]) - 1) * 100
+        # Tiny exchange basis differences are neutral; only larger dislocations count.
+        if abs(cross) >= 0.015:
+            components.append(("Kraken/Binance basis", np.sign(cross), 0.08))
+    total_weight = sum(w for _, _, w in components)
+    score = (sum(float(sign) * weight for _, sign, weight in components) / total_weight
+             if total_weight else 0.0)
+    up_weight = sum(w for _, sign, w in components if sign > 0)
+    down_weight = sum(w for _, sign, w in components if sign < 0)
+    direction = "UP" if score > 0.12 else "DOWN" if score < -0.12 else "MIXED"
+    coverage = total_weight / 1.0
+    agreement = max(up_weight, down_weight) / total_weight * 100 if total_weight else 0.0
+    # Confidence is an agreement/coverage index, explicitly not a win probability.
+    strength = agreement * min(1.0, coverage / 0.70)
+    return {"score": score, "direction": direction, "agreement": agreement,
+            "coverage": coverage, "strength": strength, "components": components}
+
+
 def parse_dt(value):
     if not value:
         return None
@@ -819,6 +938,17 @@ try:
     except Exception:
         live_spot = None
     analysis = analyze(candles, market, brti_momentum, live_spot=live_spot)
+    try:
+        binance_context = get_binance_context()
+    except Exception as feed_exc:
+        binance_context = {"spot": None, "ret1": None, "ret5": None, "funding": None,
+                           "open_interest": None, "taker_ratio": None, "long_short_ratio": None,
+                           "errors": [str(feed_exc)]}
+    try:
+        kraken_spot = get_kraken_spot()
+    except Exception:
+        kraken_spot = None
+    live_consensus = build_live_consensus(analysis, binance_context, kraken_spot)
 
 except requests.RequestException as exc:
     st.error(f"Could not load market or Coinbase candle data: {exc}")
@@ -930,11 +1060,24 @@ st.subheader("Directional estimate")
 
 # V3 probability is the calibrated model output only when its chronological
 # holdout has passed. Otherwise expose neutral 50/50 and force WAIT.
-p_up = v3_probability_yes * 100.0 if v3_evaluation.get("model_available") else 50.0
+model_up_pct = v3_probability_yes * 100.0 if v3_evaluation.get("model_available") else 50.0
+# Blend the existing history-trained model with live cross-venue/index agreement.
+# The blend is deliberately shrunk toward 50/50 and is NOT presented as calibrated odds.
+consensus_component = 50.0 + 15.0 * float(live_consensus["score"])
+if v3_evaluation.get("model_available"):
+    p_up = 50.0 + 0.55 * (model_up_pct - 50.0) + 0.45 * (consensus_component - 50.0)
+else:
+    p_up = consensus_component
+p_up = float(max(35.0, min(65.0, p_up)))
 p_down = 100.0 - p_up
 legacy_up = float(analysis["p_up"] * 100.0)
+ensemble_direction = live_consensus["direction"]
+if ensemble_direction == "MIXED" and v3_evaluation.get("model_available"):
+    ensemble_direction = "UP" if p_up >= 50.75 else "DOWN" if p_up <= 49.25 else "WAIT"
+elif ensemble_direction == "MIXED":
+    ensemble_direction = "WAIT"
 
-st.markdown("#### Version 4 live forecast")
+st.markdown("#### Version 5 multi-source live forecast")
 if v3_evaluation.get("model_available"):
     if v3_evaluation.get("passed"):
         st.success(
@@ -949,32 +1092,26 @@ if v3_evaluation.get("model_available"):
 else:
     st.error(
         f"No trained model forecast is available: {v3_evaluation.get('reason', 'insufficient history')} "
-        "The app will show the legacy indicator lean for reference only."
+        "The app will show the live cross-source consensus only when enough feeds are available."
     )
 
 left_column, right_column = st.columns(2)
-left_column.metric("Model UP / YES output", f"{p_up:.1f}%")
-right_column.metric("Model DOWN / NO output", f"{p_down:.1f}%")
+left_column.metric("Ensemble UP lean", f"{p_up:.1f}%")
+right_column.metric("Ensemble DOWN lean", f"{p_down:.1f}%")
 st.progress(int(round(max(p_up, p_down))))
 
-if v3_evaluation.get("model_available"):
-    model_direction = "UP / YES" if p_up >= 50.0 else "DOWN / NO"
-    model_separation = abs(p_up - 50.0)
-    st.markdown(f"### Experimental direction: **{model_direction}**")
-    if v3_evaluation.get("passed"):
-        st.caption(
-            f"Model output is {model_separation:.1f} percentage points from 50/50. "
-            "This is not a guarantee and should still be checked against live market pricing."
-        )
-    else:
-        st.caption(
-            f"Model output is {model_separation:.1f} points from 50/50, but is NOT validated or calibrated. "
-            "Treat this as a research lean, not a reason by itself to risk money."
-        )
-else:
-    legacy_direction = "UP / YES" if legacy_up >= 50 else "DOWN / NO"
-    st.markdown(f"### Legacy indicator lean: **{legacy_direction}**")
-    st.caption("This fallback is a heuristic, not a trained probability or validated betting signal.")
+direction_label = {"UP": "UP / YES", "DOWN": "DOWN / NO", "WAIT": "WAIT", "MIXED": "MIXED"}.get(ensemble_direction, "WAIT")
+st.markdown(f"### Multi-source direction: **{direction_label}**")
+st.caption(
+    f"Live source agreement index: {live_consensus['strength']:.0f}/100 · "
+    f"available signal weight: {live_consensus['coverage']:.0%}. "
+    "This index is NOT a probability of winning. The displayed UP/DOWN percentages are a bounded experimental blend, not calibrated odds."
+)
+st.caption(f"Underlying historical model output before live blend: UP {model_up_pct:.1f}% / DOWN {100-model_up_pct:.1f}%.")
+if ensemble_direction == "WAIT":
+    st.warning("Signals are mixed or too weak for a directional call. WAIT is the current prediction.")
+elif not v3_evaluation.get("passed"):
+    st.warning("Directional call is experimental: the historical model has not passed its chronological holdout test. Do not treat the score as a proven edge.")
 
 if not opening_window_active:
     st.warning(
@@ -987,7 +1124,7 @@ elif v3_evaluation.get("model_available"):
         "subsequent refreshes do not overwrite the opening record."
     )
 else:
-    st.warning("Opening-minute model forecast is unavailable because there is not enough settled history.")
+    st.info("The live cross-source forecast can still produce UP / DOWN / WAIT, but the history-trained model component is unavailable until enough settled opening records exist.")
 
 # Save exactly one opening snapshot per Kalshi market. A market is only
 # eligible during the configured opening window; later observations are not
@@ -997,9 +1134,9 @@ opening_prediction_saved = False
 opening_prediction_duplicate = False
 opening_direction = "WAIT"
 opening_status = "OPENING_WAIT"
-if v3_evaluation.get("model_available"):
-    opening_direction = "UP" if p_up >= 50.0 else "DOWN"
-    opening_status = "OPENING_CONFIRMED" if v3_evaluation.get("passed") else "OPENING_EXPERIMENTAL"
+if ensemble_direction in ("UP", "DOWN"):
+    opening_direction = ensemble_direction
+    opening_status = "OPENING_CONFIRMED" if v3_evaluation.get("passed") and live_consensus["coverage"] >= 0.70 else "OPENING_EXPERIMENTAL"
 
 if history_url and history_token and opening_window_active:
     prediction_row = {
@@ -1026,6 +1163,17 @@ if history_url and history_token and opening_window_active:
         "market_result": "",
         "correct": "",
         "settled_utc": "",
+        "binance_spot": round(float(binance_context["spot"]), 2) if binance_context.get("spot") else "",
+        "binance_1m_pct": binance_context.get("ret1") if binance_context.get("ret1") is not None else "",
+        "binance_5m_pct": binance_context.get("ret5") if binance_context.get("ret5") is not None else "",
+        "kraken_spot": round(float(kraken_spot), 2) if kraken_spot else "",
+        "funding_rate": binance_context.get("funding") if binance_context.get("funding") is not None else "",
+        "open_interest": binance_context.get("open_interest") if binance_context.get("open_interest") is not None else "",
+        "taker_buy_sell_ratio": binance_context.get("taker_ratio") if binance_context.get("taker_ratio") is not None else "",
+        "global_long_short_ratio": binance_context.get("long_short_ratio") if binance_context.get("long_short_ratio") is not None else "",
+        "ensemble_score": round(float(live_consensus["score"]), 5),
+        "ensemble_strength_index": round(float(live_consensus["strength"]), 1),
+        "ensemble_coverage": round(float(live_consensus["coverage"]), 3),
     }
     try:
         record_result = history_post("record", prediction=prediction_row)
@@ -1041,7 +1189,9 @@ elif not history_url or not history_token:
 
 if opening_window_active:
     st.markdown("#### Opening call")
-    if opening_direction in ("UP", "DOWN") and opening_status == "OPENING_CONFIRMED":
+    if opening_direction == "WAIT":
+        st.warning("LOCKED OPENING FORECAST: WAIT · live sources are mixed or insufficient.")
+    elif opening_direction in ("UP", "DOWN") and opening_status == "OPENING_CONFIRMED":
         st.success(f"LOCKED OPENING FORECAST: {opening_direction} · model output UP {p_up:.1f}% / DOWN {p_down:.1f}%")
     elif opening_direction in ("UP", "DOWN") and opening_status == "OPENING_EXPERIMENTAL":
         st.warning(f"LOCKED EXPERIMENTAL OPENING FORECAST: {opening_direction} · UP {p_up:.1f}% / DOWN {p_down:.1f}%. Holdout has not demonstrated an edge.")
@@ -1062,11 +1212,11 @@ else:
     )
 
 st.warning(
-    "V4 uses a regularized logistic model trained on settled Kalshi YES/NO "
-    "outcomes. It only activates when the newest chronological holdout beats "
-    "the training-prevalence baseline by a preset margin. If it fails that test, "
-    "the opening prediction is WAIT. A passing backtest is not proof of future "
-    "performance; monitor it on new unseen settlements."
+    "V5 keeps the V4 history-trained logistic model and adds live Coinbase, official BRTI, "
+    "Binance spot/futures context, and Kraken spot checks. Binance derivatives metrics "
+    "are context only; the directional blend is still experimental and is not calibrated "
+    "to a true win probability. The history model's chronological holdout status is shown "
+    "above. A passing backtest is not proof of future performance; monitor unseen settlements."
 )
 
 st.divider()
@@ -1421,6 +1571,27 @@ with st.expander("Run a historical replay", expanded=False):
             st.error(f"Candle-replay backtest failed: {exc}")
 
 st.divider()
+st.subheader("Live cross-market and derivatives context")
+feed_rows = [
+    ("Coinbase spot", money(analysis["spot"])),
+    ("Binance spot", money(binance_context.get("spot"))),
+    ("Kraken spot", money(kraken_spot)),
+    ("Binance 1m return", f"{binance_context['ret1']:+.4f}%" if binance_context.get("ret1") is not None else "Unavailable"),
+    ("Binance 5m return", f"{binance_context['ret5']:+.4f}%" if binance_context.get("ret5") is not None else "Unavailable"),
+    ("Binance perpetual funding", f"{binance_context['funding'] * 100:+.5f}%" if binance_context.get("funding") is not None else "Unavailable"),
+    ("Binance open interest", f"{binance_context['open_interest']:,.2f} BTC" if binance_context.get("open_interest") is not None else "Unavailable"),
+    ("Taker buy/sell ratio", f"{binance_context['taker_ratio']:.3f}" if binance_context.get("taker_ratio") is not None else "Unavailable"),
+    ("Global long/short account ratio", f"{binance_context['long_short_ratio']:.3f}" if binance_context.get("long_short_ratio") is not None else "Unavailable"),
+    ("Weighted source agreement", f"{live_consensus['strength']:.1f}/100 (index, not probability)"),
+]
+st.table(pd.DataFrame(feed_rows, columns=["Source / reading", "Latest value"]))
+with st.expander("Source coverage and feed diagnostics"):
+    st.write("Directional components:", live_consensus["components"])
+    if binance_context.get("errors"):
+        st.write("Unavailable Binance endpoints:", binance_context["errors"])
+    st.caption("Coinbase, Binance, Kraken and CF Benchmarks are separate data sources, but exchange prices can be correlated and are not four independent forecasts. Funding/open-interest/positioning are context only, not directional votes.")
+
+st.divider()
 st.subheader("Technical readings")
 
 indicator_rows = [
@@ -1466,4 +1637,5 @@ st.caption(
     "Read-only dashboard. Verify the exact Kalshi market rules and settlement "
     "benchmark before making any manual trading decision."
 )
+
 
